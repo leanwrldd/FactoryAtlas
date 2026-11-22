@@ -701,7 +701,7 @@ void UAtlasSubsystem::BuildWire()
 	}
 }
 
-// Connect mode (Alt+C): pick buildings as dismantle mode does, and Atlas plans the power lines that put them all on
+// Connect mode (a right drag in wire mode): pick buildings as dismantle mode does, and Atlas plans the power lines that put them all on
 // one circuit. The plan is a minimum spanning tree over the picked buildings, which keeps the wiring short and its
 // wires from crossing, with a few rules on top so it reads like hand wiring and never strands anything:
 // - Buildings already on the same circuit are one group, so no wire is built that would change nothing.

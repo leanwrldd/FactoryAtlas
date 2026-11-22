@@ -135,6 +135,30 @@ bool UAtlasSubsystem::PressDismantle(EView View, bool bRemove)
 	return true;
 }
 
+bool UAtlasSubsystem::StartConnectBox(EView View, const FVector2f& PressMetres)
+{
+	if (!IsConnecting(View))
+	{
+		if (!IsWiring(View))
+		{
+			return false;
+		}
+		SetConnecting(View, true); // Lets go of any wire being run
+		if (!IsConnecting(View))
+		{
+			return false;
+		}
+	}
+	if (!PressDismantle(View, false))
+	{
+		return false;
+	}
+	// From where the drag began, not where it crossed the drag threshold.
+	Dismantle.PressMetres = PressMetres;
+	MoveDismantle(View);
+	return true;
+}
+
 void UAtlasSubsystem::MoveDismantle(EView View)
 {
 	if (!IsPicking(View) || !Dismantle.bPressed)
@@ -481,7 +505,7 @@ void UAtlasSubsystem::CountDismantle()
 		FString Text = Types[TypeId].Name.ToString();
 		if (const AFGBuildableManufacturer* Machine = Cast<AFGBuildableManufacturer>(Building))
 		{
-			const TSubclassOf<UFGRecipe> Recipe = Machine->GetCurrentRecipe();
+			const TSubclassOf<UFGRecipe> Recipe = CurrentRecipeOf(Machine);
 			Text += Recipe ? FString::Printf(TEXT(": %s"), *UFGRecipe::GetRecipeName(Recipe).ToString()) : FString(TEXT(": no recipe"));
 		}
 		FRow& Row = Rows.FindOrAdd(Text);

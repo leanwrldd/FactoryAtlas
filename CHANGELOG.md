@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.6.1
+
+**Fixes**
+- Fixed a possible crash after a game update when the map shows recipe icons or lists the machines in a pick. Atlas
+  now reads each machine's recipe in a way that keeps working when the game's own code moves around.
+
+**Connecting power in bulk is part of wire mode**
+- Connect mode no longer has its own key or tile. In wire mode (Alt + W), drag with the right mouse button to box
+  the buildings to connect; that switches to connect mode with them picked. A right click without dragging still
+  lets go of the wire.
+- In connect mode, a right drag boxes more buildings in and a right click clears the pick. Enter builds the power
+  lines and goes back to wire mode, Esc clears the pick and then goes back to wire mode, and Alt + W leaves both.
+- The Wire tile stays lit while connecting.
+
+**Key hints**
+- The orange key box in the key hints along the bottom now hangs off the bottom edge of each hint, as in the
+  game's own key hints, instead of sitting inside it.
+
 ## 0.6.0
 
 **Basic map**

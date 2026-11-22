@@ -188,7 +188,13 @@ namespace
 		return MakeKeyHints(Shortcuts);
 	}
 
-	/** A row of key hint tiles, each an action over an orange key chip. */
+	/**
+	 * How far the key chip rides up over the tile's bottom edge. The game hangs its chip below the tile, centred
+	 * and just overlapping it, rather than inside the tile.
+	 */
+	constexpr float KeyChipOverlap = 4.f;
+
+	/** A row of key hint tiles, each an action with an orange key chip hanging off its bottom edge. */
 	TSharedRef<SWidget> MakeKeyHints(const TArray<TPair<const TCHAR*, const TCHAR*>>& Shortcuts)
 	{
 		const FAtlasStyle& Style = FAtlasStyle::Get();
@@ -197,23 +203,25 @@ namespace
 		{
 			Bar->AddSlot().AutoWidth().Padding(FMargin(2.f, 0.f))
 			[
-				SNew(SBorder)
-				.BorderImage(&Style.Tip)
-				.Padding(FMargin(12.f, 6.f, 12.f, 5.f))
+				SNew(SVerticalBox)
+				+ SVerticalBox::Slot().AutoHeight()
 				[
-					SNew(SVerticalBox)
-					+ SVerticalBox::Slot().AutoHeight().HAlign(HAlign_Center)
+					SNew(SBorder)
+					.BorderImage(&Style.Tip)
+					.HAlign(HAlign_Center)
+					.Padding(FMargin(12.f, 7.f, 12.f, 7.f + KeyChipOverlap))
 					[
 						SNew(STextBlock).Font(Style.FontBold).ColorAndOpacity(FSlateColor(TextMain)).Text(FText::FromString(Shortcuts[i].Key))
 					]
-					+ SVerticalBox::Slot().AutoHeight().HAlign(HAlign_Center).Padding(FMargin(0.f, 4.f, 0.f, 0.f))
+				]
+				// Later slots paint on top, so the chip sits over the tile's edge.
+				+ SVerticalBox::Slot().AutoHeight().HAlign(HAlign_Center).Padding(FMargin(0.f, -KeyChipOverlap, 0.f, 0.f))
+				[
+					SNew(SBorder)
+					.BorderImage(&Style.KeyChip)
+					.Padding(FMargin(6.f, 0.f))
 					[
-						SNew(SBorder)
-						.BorderImage(&Style.KeyChip)
-						.Padding(FMargin(6.f, 0.f))
-						[
-							SNew(STextBlock).Font(Style.FontSmall).ColorAndOpacity(FSlateColor(FLinearColor::White)).Text(FText::FromString(Shortcuts[i].Value))
-						]
+						SNew(STextBlock).Font(Style.FontSmall).ColorAndOpacity(FSlateColor(FLinearColor::White)).Text(FText::FromString(Shortcuts[i].Value))
 					]
 				]
 			];
@@ -727,9 +735,10 @@ public:
 					SAssignNew(WireTile, SBox)
 					.Visibility_Lambda([this]() { const UAtlasSubsystem* Atlas = Sub(); return Atlas && Atlas->CanBuildBelts() ? EVisibility::Visible : EVisibility::Collapsed; })
 					[
+						// Connect mode is part of wiring (a right drag in wire mode), so the tile stays lit and turns both off.
 						MakeModeTile(TEXT("Wire"), TEXT("Alt + W"),
-							[this]() { const UAtlasSubsystem* Atlas = Sub(); return Atlas && Atlas->IsWiring(View); },
-							[this]() { if (UAtlasSubsystem* Atlas = Sub()) { Atlas->SetWiring(View, !Atlas->IsWiring(View)); } })
+							[this]() { const UAtlasSubsystem* Atlas = Sub(); return Atlas && (Atlas->IsWiring(View) || Atlas->IsConnecting(View)); },
+							[this]() { ToggleWiring(); })
 					]
 				]
 				+ SHorizontalBox::Slot().AutoWidth().Padding(FMargin(2.f, 0.f))
@@ -762,16 +771,6 @@ public:
 							[this]() { if (UAtlasSubsystem* Atlas = Sub()) { Atlas->SetChangingRecipes(View, !Atlas->IsChangingRecipes(View)); } })
 					]
 				]
-				+ SHorizontalBox::Slot().AutoWidth().Padding(FMargin(2.f, 0.f))
-				[
-					SAssignNew(ConnectTile, SBox)
-					.Visibility_Lambda([this]() { const UAtlasSubsystem* Atlas = Sub(); return Atlas && Atlas->CanBuildBelts() ? EVisibility::Visible : EVisibility::Collapsed; })
-					[
-						MakeModeTile(TEXT("Connect"), TEXT("Alt + C"),
-							[this]() { const UAtlasSubsystem* Atlas = Sub(); return Atlas && Atlas->IsConnecting(View); },
-							[this]() { if (UAtlasSubsystem* Atlas = Sub()) { Atlas->SetConnecting(View, !Atlas->IsConnecting(View)); } })
-					]
-				]
 				+ SHorizontalBox::Slot().AutoWidth()
 				[
 					SNew(SBox)
@@ -802,6 +801,7 @@ public:
 						MakeKeyHints({
 							{ TEXT("Connect"), TEXT("LMB Building") },
 							{ TEXT("Place Pole"), TEXT("LMB Ground") },
+							{ TEXT("Connect Many"), TEXT("Drag RMB") },
 							{ TEXT("Pan"), TEXT("Drag LMB") },
 							{ TEXT("Drop Wire"), TEXT("RMB") },
 							{ TEXT("Stop Wiring"), TEXT("Esc / Alt + W") },
@@ -864,12 +864,13 @@ public:
 					[
 						MakeKeyHints({
 							{ TEXT("Pick"), TEXT("LMB") },
-							{ TEXT("Pick Box"), TEXT("Drag LMB") },
+							{ TEXT("Pick Box"), TEXT("Drag LMB / RMB") },
 							{ TEXT("Unpick Box"), TEXT("Shift + Drag LMB") },
 							{ TEXT("Pan"), TEXT("Space + Drag LMB") },
 							{ TEXT("Connect"), TEXT("Enter") },
 							{ TEXT("Clear"), TEXT("RMB") },
-							{ TEXT("Stop"), TEXT("Esc / Alt + C") },
+							{ TEXT("Back to Wiring"), TEXT("Esc") },
+							{ TEXT("Stop"), TEXT("Alt + W") },
 						})
 					]
 				]
@@ -984,12 +985,13 @@ public:
 			}
 		}
 		const FKey Key = Event.GetKey();
-		// Alt+W toggles wire mode, like Factorio's wire shortcut. Esc lets go of the wire, then leaves wire mode.
+		// Alt+W toggles wire mode, like Factorio's wire shortcut, and leaves connect mode too. Esc lets go of the wire,
+		// then leaves wire mode.
 		if (Key == EKeys::W && Event.IsAltDown() && !Event.IsControlDown() && !Event.IsShiftDown())
 		{
 			if (!Event.IsRepeat())
 			{
-				Atlas->SetWiring(View, !Atlas->IsWiring(View));
+				ToggleWiring();
 			}
 			return true;
 		}
@@ -1020,15 +1022,6 @@ public:
 			}
 			return true;
 		}
-		// Alt+C toggles connect mode: pick buildings, and Enter wires them all onto one power circuit.
-		if (Key == EKeys::C && Event.IsAltDown() && !Event.IsControlDown() && !Event.IsShiftDown())
-		{
-			if (!Event.IsRepeat())
-			{
-				Atlas->SetConnecting(View, !Atlas->IsConnecting(View));
-			}
-			return true;
-		}
 		if (Atlas->IsPicking(View))
 		{
 			if ((Key == EKeys::Enter || Key == EKeys::Virtual_Accept) && !Event.IsRepeat() && Atlas->IsDismantling(View))
@@ -1036,9 +1029,15 @@ public:
 				Atlas->DismantlePicked();
 				return true;
 			}
+			// Connect mode (a right drag in wire mode): Enter wires the pick onto one power circuit, then goes back to
+			// wiring once it is built. A failed connect keeps the pick so it can be fixed.
 			if ((Key == EKeys::Enter || Key == EKeys::Virtual_Accept) && !Event.IsRepeat() && Atlas->IsConnecting(View))
 			{
 				Atlas->ConnectPicked();
+				if (Atlas->IsConnecting(View) && Atlas->GetDismantle().Targets.IsEmpty())
+				{
+					Atlas->SetWiring(View, true);
+				}
 				return true;
 			}
 			if (Key == EKeys::Escape)
@@ -1049,7 +1048,15 @@ public:
 				}
 				else if (!Atlas->ClearDismantle())
 				{
-					Atlas->SetDismantling(View, false);
+					// Connect mode came from wire mode, so it goes back there.
+					if (Atlas->IsConnecting(View))
+					{
+						Atlas->SetWiring(View, true);
+					}
+					else
+					{
+						Atlas->SetDismantling(View, false);
+					}
 				}
 				return true;
 			}
@@ -1127,31 +1134,34 @@ public:
 	TSharedRef<SWidget> MakeModeTile(const TCHAR* Label, const TCHAR* KeyName, TFunction<bool()> IsOn, TFunction<void()> Toggle)
 	{
 		const FAtlasStyle& Style = FAtlasStyle::Get();
-		return SNew(SAtlasButton)
-			.ButtonStyle(&Style.Tinted)
-			.IsFocusable(false)
-			.ContentPadding(FMargin(12.f, 6.f, 12.f, 5.f))
-			.ButtonColorAndOpacity_Lambda([IsOn]() { return FSlateColor(IsOn() ? Accent : FLinearColor(FColor(22, 23, 26, 225))); })
-			.OnClicked_Lambda([Toggle]()
-			{
-				Toggle();
-				return FReply::Handled();
-			})
+		return SNew(SVerticalBox)
+			+ SVerticalBox::Slot().AutoHeight()
 			[
-				SNew(SVerticalBox)
-				+ SVerticalBox::Slot().AutoHeight().HAlign(HAlign_Center)
+				SNew(SAtlasButton)
+				.ButtonStyle(&Style.Tinted)
+				.IsFocusable(false)
+				.HAlign(HAlign_Center)
+				.ContentPadding(FMargin(12.f, 7.f, 12.f, 7.f + KeyChipOverlap))
+				.ButtonColorAndOpacity_Lambda([IsOn]() { return FSlateColor(IsOn() ? Accent : FLinearColor(FColor(22, 23, 26, 225))); })
+				.OnClicked_Lambda([Toggle]()
+				{
+					Toggle();
+					return FReply::Handled();
+				})
 				[
 					MakeLabel(Label, Style.FontBold, TextMain)
 				]
-				+ SVerticalBox::Slot().AutoHeight().HAlign(HAlign_Center).Padding(FMargin(0.f, 4.f, 0.f, 0.f))
+			]
+			// Hangs off the tile's bottom edge like the game's key chips; clicks on it fall through to the map.
+			+ SVerticalBox::Slot().AutoHeight().HAlign(HAlign_Center).Padding(FMargin(0.f, -KeyChipOverlap, 0.f, 0.f))
+			[
+				SNew(SBorder)
+				.Visibility(EVisibility::HitTestInvisible)
+				.BorderImage(&Style.KeyChip)
+				.BorderBackgroundColor_Lambda([IsOn]() { return FSlateColor(IsOn() ? FLinearColor(FColor(16, 16, 17)) : FLinearColor::White); })
+				.Padding(FMargin(6.f, 0.f))
 				[
-					SNew(SBorder)
-					.BorderImage(&Style.KeyChip)
-					.BorderBackgroundColor_Lambda([IsOn]() { return FSlateColor(IsOn() ? FLinearColor(FColor(16, 16, 17)) : FLinearColor::White); })
-					.Padding(FMargin(6.f, 0.f))
-					[
-						MakeLabel(KeyName, Style.FontSmall, FLinearColor::White)
-					]
+					MakeLabel(KeyName, Style.FontSmall, FLinearColor::White)
 				]
 			];
 	}
@@ -1583,6 +1593,45 @@ public:
 		return true;
 	}
 
+	/** The Wire tile and Alt+W: wire mode on, or wire and connect mode off. */
+	void ToggleWiring()
+	{
+		UAtlasSubsystem* Atlas = Sub();
+		if (!Atlas)
+		{
+			return;
+		}
+		if (Atlas->IsConnecting(View))
+		{
+			Atlas->SetConnecting(View, false);
+			return;
+		}
+		Atlas->SetWiring(View, !Atlas->IsWiring(View));
+	}
+
+	/**
+	 * A right press over this map in wire or connect mode: true when this processor should own it. A drag then boxes
+	 * buildings to connect (see StartConnectBox), and a press that stays put drops the wire or clears the pick.
+	 */
+	bool OnMapConnectBoxPress(const FVector2f& ScreenPosition, FVector2f& OutPressMetres)
+	{
+		const UAtlasSubsystem* Atlas = Sub();
+		if (!Atlas || (!Atlas->IsWiring(View) && !Atlas->IsConnecting(View)) || Atlas->IsPointerOverPanel(View)
+			|| !Atlas->IsPointOnMap(ScreenPosition, View))
+		{
+			return false;
+		}
+		OutPressMetres = Atlas->GetMapCursorUv(View) * Atlas::MapWidthMetres;
+		return true;
+	}
+
+	/** The right press moved far enough to be a drag: starts the connect box. */
+	bool OnMapConnectBoxStart(const FVector2f& PressMetres)
+	{
+		UAtlasSubsystem* Atlas = Sub();
+		return Atlas && Atlas->StartConnectBox(View, PressMetres);
+	}
+
 	/** The Place tile and Alt+Q: on with the picker open when nothing is in hand yet, or off. */
 	void TogglePlacing()
 	{
@@ -1960,7 +2009,6 @@ public:
 			|| (PlaceTile.IsValid() && Atlas->CanBuildBelts() && PlaceTile->GetTickSpaceGeometry().IsUnderLocation(Cursor))
 			|| (DismantleTile.IsValid() && Atlas->CanBuildBelts() && DismantleTile->GetTickSpaceGeometry().IsUnderLocation(Cursor))
 			|| (RecipeTile.IsValid() && Atlas->CanBuildBelts() && RecipeTile->GetTickSpaceGeometry().IsUnderLocation(Cursor))
-			|| (ConnectTile.IsValid() && Atlas->CanBuildBelts() && ConnectTile->GetTickSpaceGeometry().IsUnderLocation(Cursor))
 			|| (RecipePanel.IsValid() && HasRecipePanel() && RecipePanel->GetTickSpaceGeometry().IsUnderLocation(Cursor))
 			|| (PlacePicker.IsValid() && bPlacePicker && Atlas->IsPlacing(View) && PlacePicker->GetTickSpaceGeometry().IsUnderLocation(Cursor));
 		Atlas->SetPointerOverPanel(bOverPanel, View);
@@ -4584,7 +4632,6 @@ private:
 	TSharedPtr<SBox> PlaceTile;
 	TSharedPtr<SBox> DismantleTile;
 	TSharedPtr<SBox> RecipeTile;
-	TSharedPtr<SBox> ConnectTile;
 	TSharedPtr<SWidget> RecipePanel;
 	TSharedPtr<SVerticalBox> RecipeGroupList;
 	uint32 BuiltRecipeGroupsVersion = MAX_uint32;
@@ -4698,7 +4745,24 @@ public:
 				return true;
 			}
 		}
-		// In wire mode a plain right press lets go of the wire being run. Press and release are both swallowed, so
+		// In wire and connect mode a plain right press is held until it is known whether it drags: a drag boxes
+		// buildings to connect onto one circuit, a click lets go of the wire or clears the pick. Press and release
+		// are both swallowed, so the map neither pans nor opens its marker menu.
+		if (Event.GetEffectingButton() == EKeys::RightMouseButton && !Event.GetModifierKeys().AnyModifiersDown())
+		{
+			const TSharedPtr<SAtlasHud> Pinned = Hud.Pin();
+			const FVector2f At(Event.GetScreenSpacePosition());
+			if (Pinned && Pinned->OnMapConnectBoxPress(At, ConnectPressMetres))
+			{
+				bConnectPress = true;
+				bConnectBoxing = false;
+				ConnectPressAt = At;
+				bDragPaste = false;
+				bDown = false;
+				return true;
+			}
+		}
+		// In place mode a plain right press puts down the building in hand. Press and release are both swallowed, so
 		// the map doesn't open its marker menu.
 		if (Event.GetEffectingButton() == EKeys::RightMouseButton && !Event.GetModifierKeys().AnyModifiersDown())
 		{
@@ -4806,6 +4870,24 @@ public:
 			}
 			return true;
 		}
+		if (bConnectPress && Event.GetEffectingButton() == EKeys::RightMouseButton)
+		{
+			bConnectPress = false;
+			if (bConnectBoxing)
+			{
+				bConnectBoxing = false;
+				if (UAtlasSubsystem* Atlas = Sub())
+				{
+					Atlas->ReleaseDismantle(Atlas->GetDismantle().View);
+				}
+			}
+			else if (const TSharedPtr<SAtlasHud> Pinned = Hud.Pin())
+			{
+				// A press that stayed put: lets go of the wire, or clears the pick.
+				Pinned->OnMapWireDrop(ConnectPressAt);
+			}
+			return true;
+		}
 		if (bPlacePress && Event.GetEffectingButton() == EKeys::LeftMouseButton)
 		{
 			bPlacePress = false;
@@ -4899,6 +4981,37 @@ public:
 				bDismantleMoved = true;
 			}
 			if (bDismantleMoved)
+			{
+				Atlas->MoveDismantle(Atlas->GetDismantle().View);
+			}
+			return false;
+		}
+		if (bConnectPress)
+		{
+			UAtlasSubsystem* Atlas = Sub();
+			const TSharedPtr<SAtlasHud> Pinned = Hud.Pin();
+			if (!Atlas || !Pinned || !Event.IsMouseButtonDown(EKeys::RightMouseButton) || (bConnectBoxing && !Atlas->GetDismantle().bPressed))
+			{
+				// Cancelled, or the release went somewhere this didn't see.
+				if (Atlas && bConnectBoxing)
+				{
+					Atlas->CancelDismantleBox();
+				}
+				bConnectPress = false;
+				bConnectBoxing = false;
+				return false;
+			}
+			if (!bConnectBoxing && FVector2f::Distance(FVector2f(Event.GetScreenSpacePosition()), ConnectPressAt) >= 5.f)
+			{
+				// Switches wire mode to connect mode, so the box picks buildings to join onto one circuit.
+				bConnectBoxing = Pinned->OnMapConnectBoxStart(ConnectPressMetres);
+				if (!bConnectBoxing)
+				{
+					bConnectPress = false;
+					return false;
+				}
+			}
+			if (bConnectBoxing)
 			{
 				Atlas->MoveDismantle(Atlas->GetDismantle().View);
 			}
@@ -5042,6 +5155,11 @@ private:
 	bool bDismantlePress = false;
 	bool bDismantleMoved = false;
 	FVector2f DismantlePressAt = FVector2f::ZeroVector;
+	/** A right press in wire or connect mode: drops the wire or clears the pick, or boxes buildings to connect once it moves. */
+	bool bConnectPress = false;
+	bool bConnectBoxing = false;
+	FVector2f ConnectPressAt = FVector2f::ZeroVector;
+	FVector2f ConnectPressMetres = FVector2f::ZeroVector;
 	/** A left press in place mode with a building in hand: a click, or a row once it moves. */
 	bool bPlacePress = false;
 	bool bPlaceMoved = false;

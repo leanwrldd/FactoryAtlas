@@ -369,7 +369,7 @@ namespace Atlas
 
 	/**
 	 * What a pick on the map is for: dismantling it (Alt+F), changing the recipe of every machine in it (Alt+R), or
-	 * wiring everything in it onto one power circuit (Alt+C).
+	 * wiring everything in it onto one power circuit (a right drag in wire mode).
 	 */
 	enum class EPickPurpose : uint8 { Dismantle, Recipe, Power };
 
@@ -866,6 +866,11 @@ public:
 	void SetDismantling(Atlas::EView View, bool bOn) { SetPicking(View, Atlas::EPickPurpose::Dismantle, bOn); }
 	void SetChangingRecipes(Atlas::EView View, bool bOn) { SetPicking(View, Atlas::EPickPurpose::Recipe, bOn); }
 	void SetConnecting(Atlas::EView View, bool bOn) { SetPicking(View, Atlas::EPickPurpose::Power, bOn); }
+	/**
+	 * A right drag in wire or connect mode: switches wire mode to connect mode and starts a pick box from PressMetres,
+	 * where the drag began. Connect mode has no key of its own; this drag is the way in. False when neither mode is on.
+	 */
+	bool StartConnectBox(Atlas::EView View, const FVector2f& PressMetres);
 	/** Connect mode: builds the planned power lines (AtlasWires.cpp), paid like the build gun, then clears the pick. */
 	void ConnectPicked();
 	/** Goes up whenever the recipe pick's groups change, so the recipe list knows to rebuild. */
@@ -950,6 +955,8 @@ private:
 	/** True for a placed building Atlas should draw: not a lightweight stand-in, and not a part the HUB spawns for itself. */
 	static bool IsMappedActor(const AFGBuildable* Buildable);
 	void QueueActor(AFGBuildable* Buildable, bool bAdded);
+	/** The machine's recipe, read through reflection: the inlined getter uses the header's offset, which a game patch can move. */
+	static UClass* CurrentRecipeOf(const AFGBuildableManufacturer* Machine);
 	void Scan();
 	void LaunchJob(TSharedPtr<Atlas::FGrid> Replacement);
 	void FinishJob();

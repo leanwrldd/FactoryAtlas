@@ -2191,6 +2191,20 @@ void UAtlasSubsystem::HandleLightweight(UClass* Class, const FRuntimeBuildableIn
 	}
 }
 
+UClass* UAtlasSubsystem::CurrentRecipeOf(const AFGBuildableManufacturer* Machine)
+{
+	// GetCurrentRecipe() is FORCEINLINE, so it compiles to a read at the offset in the headers Atlas was built
+	// against. After a game patch moves AFGBuildableManufacturer's members, that read lands on something else and
+	// crashes on the next dereference. The reflected property carries the running game's own offset.
+	static const FClassProperty* Property = FindFProperty<FClassProperty>(AFGBuildableManufacturer::StaticClass(), TEXT("mCurrentRecipe"));
+	if (!Machine || !Property)
+	{
+		return nullptr;
+	}
+	UClass* Recipe = Cast<UClass>(Property->GetObjectPropertyValue_InContainer(Machine));
+	return Recipe && Recipe->IsChildOf(UFGRecipe::StaticClass()) ? Recipe : nullptr;
+}
+
 const TArray<FRecipeIcon>& UAtlasSubsystem::GetRecipeIcons()
 {
 	const double Now = FPlatformTime::Seconds();
@@ -2210,7 +2224,7 @@ const TArray<FRecipeIcon>& UAtlasSubsystem::GetRecipeIcons()
 			It.RemoveCurrent();
 			continue;
 		}
-		UClass* Recipe = Building->GetCurrentRecipe().Get();
+		UClass* Recipe = CurrentRecipeOf(Building);
 		const int32* TypeId = Recipe ? TypeIndex.Find(Building->GetClass()) : nullptr;
 		if (!TypeId)
 		{
