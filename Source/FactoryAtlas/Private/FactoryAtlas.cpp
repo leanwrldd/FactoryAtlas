@@ -1,6 +1,7 @@
 #include "FactoryAtlas.h"
 
 #include "AtlasSubsystem.h"
+#include "Buildables/FGBuildable.h"
 #include "FGLightweightBuildableSubsystem.h"
 #include "Modules/ModuleManager.h"
 #include "Patching/NativeHookManager.h"

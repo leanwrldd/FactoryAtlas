@@ -4,6 +4,7 @@
 #include "AtlasPng.h"
 #include "AtlasRealistic.h"
 
+#include "Algo/Find.h"
 #include "Algo/Sort.h"
 #include "Async/ParallelFor.h"
 #include "Buildables/FGBuildable.h"
@@ -90,69 +91,13 @@ namespace
 		return FPaths::ProjectSavedDir() / TEXT("FactoryAtlas") / TEXT("Settings.txt");
 	}
 
-	FBox MeshBounds(UClass* Class, const AFGBuildable* Default)
+	FBox MeshBounds(UClass* Class)
 	{
 		FBox Box(ForceInit);
-		const auto AddMesh = [&Box](const UStaticMesh* Mesh, const FTransform& Transform)
+		ForEachTemplateMesh(Class, [&Box](UStaticMesh* Mesh, const FTransform& Transform)
 		{
-			if (Mesh)
-			{
-				Box += Mesh->GetBoundingBox().TransformBy(Transform);
-			}
-		};
-		const auto AddComponent = [&AddMesh](const UObject* Object)
-		{
-			if (const UStaticMeshComponent* Component = Cast<UStaticMeshComponent>(Object))
-			{
-				AddMesh(Component->GetStaticMesh(), Component->GetRelativeTransform());
-			}
-		};
-
-		// Most buildings are drawn from this list rather than from components.
-		if (const UAbstractInstanceDataObject* Instances = Default->GetLightweightInstanceData())
-		{
-			for (const FInstanceData& Instance : Instances->GetInstanceData())
-			{
-				AddMesh(Instance.StaticMesh, Instance.RelativeTransform);
-			}
-		}
-		if (Box.IsValid)
-		{
-			return Box;
-		}
-
-		for (UClass* Current = Class; Current; Current = Current->GetSuperClass())
-		{
-			if (const UBlueprintGeneratedClass* Blueprint = Cast<UBlueprintGeneratedClass>(Current))
-			{
-				if (UInheritableComponentHandler* Inherited = Blueprint->InheritableComponentHandler)
-				{
-					TArray<UActorComponent*> Templates;
-					Inherited->GetAllTemplates(Templates, true);
-					for (const UActorComponent* Template : Templates)
-					{
-						AddComponent(Template);
-					}
-				}
-				if (const USimpleConstructionScript* Script = Blueprint->SimpleConstructionScript)
-				{
-					for (const USCS_Node* Node : Script->GetAllNodes())
-					{
-						if (Node)
-						{
-							AddComponent(Node->ComponentTemplate);
-						}
-					}
-				}
-			}
-
-			TArray<UObject*> Subobjects;
-			Current->GetDefaultObjectSubobjects(Subobjects);
-			for (const UObject* Subobject : Subobjects)
-			{
-				AddComponent(Subobject);
-			}
-		}
+			Box += Mesh->GetBoundingBox().TransformBy(Transform);
+		});
 		return Box;
 	}
 
@@ -174,6 +119,35 @@ namespace
 		return FText::FromString(Fallback.Replace(TEXT("_"), TEXT(" ")));
 	}
 
+	/** An mSplinePoints array whose elements are structs with FVector Location and Tangent, or null. */
+	const FArrayProperty* FindPointArray(UClass* Class)
+	{
+		const FArrayProperty* Array = FindFProperty<FArrayProperty>(Class, TEXT("mSplinePoints"));
+		const FStructProperty* Inner = Array ? CastField<FStructProperty>(Array->Inner) : nullptr;
+		if (!Inner || !Inner->Struct)
+		{
+			return nullptr;
+		}
+		const auto IsVector = [Inner](const TCHAR* Name)
+		{
+			const FStructProperty* Field = FindFProperty<FStructProperty>(Inner->Struct, Name);
+			return Field && Field->Struct == TBaseStructure<FVector>::Get();
+		};
+		return IsVector(TEXT("Location")) && IsVector(TEXT("Tangent")) ? Array : nullptr;
+	}
+
+	/** A numeric property's value on the object, or 0 when there is no such property. */
+	double ReadNumber(UClass* Class, const UObject* Object, const TCHAR* Name)
+	{
+		const FNumericProperty* Property = FindFProperty<FNumericProperty>(Class, Name);
+		if (!Property || !Object)
+		{
+			return 0.0;
+		}
+		const void* Value = Property->ContainerPtrToValuePtr<void>(Object);
+		return Property->IsFloatingPoint() ? Property->GetFloatingPointPropertyValue(Value) : double(Property->GetSignedIntPropertyValue(Value));
+	}
+
 	void Classify(UClass* Class, FType& Type)
 	{
 		const AFGBuildable* Default = GetDefault<AFGBuildable>(Class);
@@ -187,16 +161,6 @@ namespace
 			return;
 		}
 
-		// For now: Road Maker (ficsit.app/mod/RoadMaker) draws its roads on the map itself, and ours on top of
-		// them look wrong. Leave everything from that mod out until the two can share the map.
-		const FString ClassPath = Class->GetPathName();
-		if (ClassPath.StartsWith(TEXT("/RoadMaker/")) || ClassPath.StartsWith(TEXT("/Script/RoadMaker.")))
-		{
-			Type.Kind = EKind::Skip;
-			Type.Category = ECategory::Paths;
-			return;
-		}
-
 		// Path nodes are only the joints; the segments between them are drawn as the path.
 		if (Class->IsChildOf<AFGVehiclePathNode>() || ClassName.Contains(TEXT("VehiclePathNode")))
 		{
@@ -205,8 +169,35 @@ namespace
 			return;
 		}
 
+		// Road Maker (ficsit.app/mod/RoadMaker) draws its own roads on the map, above Atlas's layer. Drawing them here
+		// too only puts a second, worse road under its one, so leave out the road surface and what is painted on it.
+		// Its fences, tunnels, gantries and the like are still drawn by Atlas.
+		for (const UClass* Super = Class; Super; Super = Super->GetSuperClass())
+		{
+			static const FName RoadMakerRoadClasses[] = {
+				TEXT("RMBuildableRoad"), TEXT("RMBuildableIntersection"), TEXT("RMBuildableLanePaint"), TEXT("RMBuildableMarking") };
+			if (Algo::Find(RoadMakerRoadClasses, Super->GetFName()))
+			{
+				Type.Kind = EKind::Skip;
+				Type.Category = ECategory::Paths;
+				return;
+			}
+		}
+
 		bool bSplineLike = false;
-		if (Class->IsChildOf<AFGVehiclePathSegment>() || (ClassName.Contains(TEXT("Road")) && !ClassName.Contains(TEXT("Intersection"))))
+		if (const FArrayProperty* Points = FindPointArray(Class))
+		{
+			// Road Maker roads and walking paths: no spline component, just this array and a procedural mesh.
+			bSplineLike = true;
+			Type.Kind = EKind::PointArray;
+			Type.PointArray = Points;
+			Type.Category = ECategory::Paths;
+			const double WidthCm = ReadNumber(Class, Default, TEXT("mWidthCm"));
+			const double Foundations = ReadNumber(Class, Default, TEXT("mWidthInFoundations"));
+			Type.HalfWidthCm = WidthCm > 1.0 ? float(WidthCm * 0.5) : Foundations > 0.0 ? float(Foundations * 400.0) : 400.f;
+			Type.HalfWidthCm = FMath::Clamp(Type.HalfWidthCm, 25.f, 5000.f);
+		}
+		else if (Class->IsChildOf<AFGVehiclePathSegment>() || (ClassName.Contains(TEXT("Road")) && !ClassName.Contains(TEXT("Intersection"))))
 		{
 			bSplineLike = true;
 			Type.Kind = EKind::SplineComponent;
@@ -222,7 +213,22 @@ namespace
 			else if (Class->IsChildOf<AFGBuildablePipeline>()) { Type.Category = ECategory::Pipes; Type.HalfWidthCm = 55.f; }
 			else if (Class->IsChildOf<AFGBuildableRailroadTrack>()) { Type.Category = ECategory::Rails; Type.HalfWidthCm = 170.f; }
 			else if (ClassName.Contains(TEXT("Road")) || ClassName.Contains(TEXT("VehiclePath"))) { Type.Category = ECategory::Paths; Type.HalfWidthCm = 150.f; }
-			else { Type.Category = ECategory::Other; Type.HalfWidthCm = 50.f; }
+			else
+			{
+				// Splines from other mods (e.g. cargo tubes) can be any size: take the width from the spline mesh,
+				// whose length runs along X, so its Y extent is half the width seen from above.
+				Type.Category = ECategory::Other;
+				Type.HalfWidthCm = 50.f;
+				const IFGSplineBuildableInterface* Spline = Cast<IFGSplineBuildableInterface>(Default);
+				if (const UStaticMesh* Mesh = Spline ? Spline->GetSplineMesh() : nullptr)
+				{
+					const float HalfY = float(Mesh->GetBounds().BoxExtent.Y);
+					if (HalfY > 1.f)
+					{
+						Type.HalfWidthCm = FMath::Clamp(HalfY, 10.f, 5000.f);
+					}
+				}
+			}
 		}
 		else if (Class->IsChildOf<AFGBuildableWire>())
 		{
@@ -259,7 +265,7 @@ namespace
 			FBox Box = Default->GetCombinedClearanceBox();
 			if (!Box.IsValid)
 			{
-				Box = MeshBounds(Class, Default);
+				Box = MeshBounds(Class);
 			}
 			if (Box.IsValid)
 			{
@@ -288,7 +294,7 @@ namespace
 	/** Belts, pipes, rails, roads and wires: one long shape drawn as many pieces, which the shader joins up. */
 	bool IsPathKind(EKind Kind)
 	{
-		return Kind == EKind::Spline || Kind == EKind::SplineComponent || Kind == EKind::Wire;
+		return Kind == EKind::Spline || Kind == EKind::SplineComponent || Kind == EKind::PointArray || Kind == EKind::Wire;
 	}
 
 	template <typename FSink>
@@ -392,11 +398,45 @@ namespace
 		}
 	}
 
+	/** Points are in the actor's space with one tangent each, used both to leave and to arrive. */
+	template <typename FSink>
+	void EmitPointArray(AFGBuildable* Buildable, const FType& Type, int32 TypeId, int32 Paint, FSink& Sink)
+	{
+		const FArrayProperty* Array = Type.PointArray;
+		const FStructProperty* Inner = Array ? CastField<FStructProperty>(Array->Inner) : nullptr;
+		const FProperty* LocationField = Inner ? Inner->Struct->FindPropertyByName(TEXT("Location")) : nullptr;
+		const FProperty* TangentField = Inner ? Inner->Struct->FindPropertyByName(TEXT("Tangent")) : nullptr;
+		if (!LocationField || !TangentField)
+		{
+			return;
+		}
+
+		FScriptArrayHelper Points(Array, Array->ContainerPtrToValuePtr<void>(Buildable));
+		const FTransform& Transform = Buildable->GetActorTransform();
+		const auto Read = [&](int32 Index, FVector& OutLocation, FVector& OutTangent)
+		{
+			const uint8* Element = Points.GetRawPtr(Index);
+			OutLocation = Transform.TransformPosition(*LocationField->ContainerPtrToValuePtr<FVector>(Element));
+			OutTangent = Transform.TransformVector(*TangentField->ContainerPtrToValuePtr<FVector>(Element));
+		};
+
+		FVector P0, T0, P1, T1;
+		for (int32 i = 0; i + 1 < Points.Num(); i++)
+		{
+			Read(i, P0, T0);
+			Read(i + 1, P1, T1);
+			EmitSpan(P0, T0, P1, T1, Type, TypeId, Paint, Sink);
+		}
+	}
+
 	template <typename FSink>
 	void EmitActor(AFGBuildable* Buildable, const FType& Type, int32 TypeId, int32 Paint, FSink& Sink)
 	{
 		switch (Type.Kind)
 		{
+		case EKind::PointArray:
+			EmitPointArray(Buildable, Type, TypeId, Paint, Sink);
+			break;
 		case EKind::Spline:
 			EmitSpline(Buildable, Type, TypeId, Paint, Sink);
 			break;
@@ -498,6 +538,76 @@ bool UAtlasSubsystem::ShouldCreateSubsystem(UObject* Outer) const
 	return !IsRunningDedicatedServer() && Super::ShouldCreateSubsystem(Outer);
 }
 
+void Atlas::ForEachTemplateMesh(UClass* Class, TFunctionRef<void(UStaticMesh*, const FTransform&)> Visit)
+{
+	const AFGBuildable* Default = Class ? Cast<AFGBuildable>(Class->GetDefaultObject()) : nullptr;
+	if (!Default)
+	{
+		return;
+	}
+
+	// Most buildings are drawn from this list rather than from components.
+	bool bAny = false;
+	if (const UAbstractInstanceDataObject* Instances = Default->GetLightweightInstanceData())
+	{
+		for (const FInstanceData& Instance : Instances->GetInstanceData())
+		{
+			if (Instance.StaticMesh)
+			{
+				Visit(Instance.StaticMesh, Instance.RelativeTransform);
+				bAny = true;
+			}
+		}
+	}
+	if (bAny)
+	{
+		return;
+	}
+
+	const auto VisitComponent = [&Visit](const UObject* Object)
+	{
+		if (const UStaticMeshComponent* Component = Cast<UStaticMeshComponent>(Object))
+		{
+			if (UStaticMesh* Mesh = Component->GetStaticMesh())
+			{
+				Visit(Mesh, Component->GetRelativeTransform());
+			}
+		}
+	};
+	for (UClass* Current = Class; Current; Current = Current->GetSuperClass())
+	{
+		if (const UBlueprintGeneratedClass* Blueprint = Cast<UBlueprintGeneratedClass>(Current))
+		{
+			if (UInheritableComponentHandler* Inherited = Blueprint->InheritableComponentHandler)
+			{
+				TArray<UActorComponent*> Templates;
+				Inherited->GetAllTemplates(Templates, true);
+				for (const UActorComponent* Template : Templates)
+				{
+					VisitComponent(Template);
+				}
+			}
+			if (const USimpleConstructionScript* Script = Blueprint->SimpleConstructionScript)
+			{
+				for (const USCS_Node* Node : Script->GetAllNodes())
+				{
+					if (Node)
+					{
+						VisitComponent(Node->ComponentTemplate);
+					}
+				}
+			}
+		}
+
+		TArray<UObject*> Subobjects;
+		Current->GetDefaultObjectSubobjects(Subobjects);
+		for (const UObject* Subobject : Subobjects)
+		{
+			VisitComponent(Subobject);
+		}
+	}
+}
+
 bool UAtlasSubsystem::DoesSupportWorldType(const EWorldType::Type WorldType) const
 {
 	return WorldType == EWorldType::Game || WorldType == EWorldType::PIE;
@@ -515,6 +625,7 @@ void UAtlasSubsystem::Initialize(FSubsystemCollectionBase& Collection)
 	{
 		ActorDestroyedHandle = World->AddOnActorDestroyedHandler(FOnActorDestroyed::FDelegate::CreateUObject(this, &UAtlasSubsystem::OnActorDestroyed));
 	}
+	StartBuildGunMemory();
 }
 
 void UAtlasSubsystem::Deinitialize()
@@ -525,6 +636,8 @@ void UAtlasSubsystem::Deinitialize()
 		bJobActive = false;
 	}
 	StopRenderExport(true);
+	StopShapes();
+	StopBuildGunMemory();
 	CancelBeltDrag();
 	SetWiring(Wire.View, false);
 	SetPlacing(Place.View, false);
@@ -1156,7 +1269,7 @@ bool UAtlasSubsystem::SelectHovered()
 			return false;
 		}
 		const FDecoded Record(Hover.Source);
-		SelectionRecord = Encode(Record.X, Record.Y, Record.Z, Record.HalfX, Record.HalfY, Record.Angle, HighlightType, 0);
+		SelectionRecord = AsOverlay(Record, HighlightType);
 		SelectionVersion++;
 		return true;
 	};
@@ -1465,6 +1578,14 @@ void UAtlasSubsystem::SetPickedRecipe(UClass* MachineClass, UClass* Recipe)
 	ShowToast(FText::FromString(Text), Changed == 0 && Already == 0);
 	PlayClipboardSound(Changed == 0 && Already == 0 ? EClipboardSound::Error : EClipboardSound::Paste);
 	bPortsDirty = true; // A new recipe can change which ports a machine uses
+
+	// This kind of machine is done, so it leaves the pick and its list closes; other kinds still picked keep theirs.
+	Dismantle.Targets.RemoveAll([MachineClass](const FDismantleTarget& Target)
+	{
+		const AFGBuildable* Building = Target.Actor.Get();
+		return !IsValid(Building) || Building->GetClass() == MachineClass;
+	});
+	Dismantle.bCapped = false;
 	RefreshDismantle();
 }
 
@@ -1837,6 +1958,7 @@ int32 UAtlasSubsystem::TypeFor(UClass* Class)
 	const int32 Index = Types.Add(MoveTemp(Type));
 	TypeIndex.Add(Class, Index);
 	ApplyTypeColor(Index);
+	QueueShape(Index);
 	return Index;
 }
 
@@ -2121,6 +2243,16 @@ void UAtlasSubsystem::QueueActor(AFGBuildable* Buildable, bool bAdded)
 	if (!bScanned || !IsMappedActor(Buildable))
 	{
 		return;
+	}
+
+	// A wire spawned directly is added before Connect gives it its ends, so it has none yet. It is skipped here
+	// both ways and queued by whoever connects it; otherwise the map would hold a line at the world origin.
+	if (const AFGBuildableWire* Cable = Cast<AFGBuildableWire>(Buildable))
+	{
+		if (Cable->GetConnectionLocation(0).Equals(Cable->GetConnectionLocation(1)))
+		{
+			return;
+		}
 	}
 
 	const int32 TypeId = TypeFor(Buildable->GetClass());
@@ -2554,7 +2686,7 @@ void UAtlasSubsystem::UpdateHover(FVector2f Uv, float PixelsPerMetre, EView View
 					Hover.WorldMetres = FVector2f(
 						float((MapWestCm + double(Record.X) / PositionMax * MapWidthCm) / 100.0),
 						float((MapNorthCm + double(Record.Y) / PositionMax * MapHeightCm) / 100.0));
-					Hover.Record = Encode(Record.X, Record.Y, Z, Record.HalfX, Record.HalfY, Record.Angle, HighlightType, 0);
+					Hover.Record = AsOverlay(Record, HighlightType);
 					Hover.Source = Cell[i];
 					break;
 				}

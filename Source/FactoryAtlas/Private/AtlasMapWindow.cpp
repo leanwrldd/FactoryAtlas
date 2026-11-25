@@ -335,13 +335,6 @@ private:
 		{
 			PaintText(Geometry, OutDrawElements, ++Layer, FVector2f(12.f, 10.f), TEXT("Open the in-game map once to show the terrain here."));
 		}
-		if (bRealistic)
-		{
-			const FVector2f Corner(Geometry.LocalToAbsolute(FVector2D::ZeroVector));
-			const FVector2f Far(Geometry.LocalToAbsolute(FVector2D(Size)));
-			Realistic::PaintCredit(FSlateRect(Corner.X, Corner.Y, Far.X, Far.Y), Geometry.Scale, OutDrawElements, ++Layer);
-			++Layer;
-		}
 		return Layer;
 	}
 };

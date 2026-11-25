@@ -1,5 +1,44 @@
 # Changelog
 
+## 0.7.0
+
+**Machine outlines**
+- Machines, generators, extractors, storage and the like are drawn in their own outline as seen from above, instead
+  of as plain boxes. Foundations, walls and roofs stay boxes, since that is already what they look like.
+- Each kind of building is captured once, the first time it shows up, and kept on disk, so it costs nothing after.
+  When zoomed far out, buildings go back to boxes, where an outline would only flicker.
+- The hover highlight, the selection and buildings marked red take the building's outline too.
+
+**Build gun kept across the map**
+- Opening the game's map puts the build gun away, with or without Atlas. Atlas now gives it back when the map
+  closes: the building or blueprint in hand, dismantle mode or paint mode, as it was.
+
+**Road Maker**
+- [Road Maker](https://ficsit.app/mod/RoadMaker) draws its roads on Atlas's map itself, above the terrain and
+  buildings and under the game's icons. Atlas no longer draws its own copy of them underneath.
+- Road Maker's fences, tunnels, gantries and sign walls show on the map again. Only its roads, intersections,
+  lane paint and markings are left to Road Maker.
+
+**Other mods**
+- Curved paths from other mods that keep their own list of points are drawn on the map.
+- Belts and tubes from other mods (such as cargo tubes) are drawn as wide as they really are, instead of one
+  fixed width.
+
+**Foundation rows**
+- A dragged row of foundations is built all at once when you let go, instead of one piece at a time. The whole
+  row's cost is checked first, and as many pieces as you can pay for are built.
+
+**Power lines**
+- Wiring to or from a power tower picks the right connection: tower tops only link to other towers, so a line from
+  a tower to a building goes from its bottom. A line the two ends can't take is refused with a reason.
+- If the game builds a power line somewhere other than where it was aimed, Atlas takes it down again at once and
+  nothing is paid.
+- Fixed power lines built in connect mode sometimes leaving a stray line on the map, running to the middle of the world.
+
+**Recipes**
+- After setting a recipe on the machines in a pick, that kind of machine leaves the pick and its list closes.
+  Other kinds still picked keep theirs.
+
 ## 0.6.1
 
 **Fixes**

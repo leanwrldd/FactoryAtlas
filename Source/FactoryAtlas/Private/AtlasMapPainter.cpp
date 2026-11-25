@@ -90,6 +90,10 @@ bool FAtlasMapPainter::EnsureMaterial(UAtlasSubsystem& Atlas)
 
 	Material.Reset(UMaterialInstanceDynamic::Create(Parent, GetTransientPackage()));
 	Material->SetTextureParameterValue(TEXT("Palette"), Atlas.GetPalette());
+	if (UTexture2D* Shapes = Atlas.GetShapes())
+	{
+		Material->SetTextureParameterValue(TEXT("Shapes"), Shapes);
+	}
 	Brush = MakeShared<FSlateMaterialBrush>(*Material.Get(), FVector2f(64.f, 64.f));
 	MaterialHandle = FSlateApplication::Get().GetRenderer()->GetResourceHandle(*Brush);
 

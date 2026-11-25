@@ -32,6 +32,7 @@
 #include "Engine/InheritableComponentHandler.h"
 #include "Engine/SCS_Node.h"
 #include "Engine/SimpleConstructionScript.h"
+#include "Engine/Level.h"
 #include "Engine/World.h"
 #include "Framework/Application/SlateApplication.h"
 #include "FGConnectionComponent.h"
@@ -46,6 +47,8 @@
 #include "FGBuildableSubsystem.h"
 #include "FGCharacterPlayer.h"
 #include "FGBlueprintProxy.h"
+#include "FGCentralStorageSubsystem.h"
+#include "FGInventoryComponent.h"
 #include "FGConstructDisqualifier.h"
 #include "FGLightweightBuildableSubsystem.h"
 #include "FGRecipe.h"
@@ -69,6 +72,7 @@ namespace AtlasPlaceDetail
 	constexpr int32 QuarterTurn = 90;
 	constexpr int32 DefaultFineStep = 10;
 	constexpr int32 MaxRowSpots = 40;         // The most buildings one drag lays out
+	const FName AtlasRowPieceTag(TEXT("AtlasRowPiece")); // A child hologram standing on another spot of a row built at once
 	constexpr double ManifoldReachCm = 3000.0; // How far from the row a machine port may be to line up with
 	constexpr double ManifoldHeightCm = 600.0; // and how far above or below it
 
@@ -977,6 +981,15 @@ bool UAtlasSubsystem::ConstructPlace(FText& OutError, AActor** OutBuilt)
 	const int32 Before = bLightweight ? CountLightweights(GetWorld(), BuildClass) : 0;
 	const FTransform Where = Live->GetActorTransform();
 	const TArray<FItemAmount> Cost = Live->GetCost(true);
+	// The other pieces of a row built at once ride along as children; where each stands finds its instance after.
+	TArray<FTransform> RowPieces;
+	for (AFGHologram* Child : Live->GetHologramChildren())
+	{
+		if (Child && Child->Tags.Contains(AtlasRowPieceTag))
+		{
+			RowPieces.Add(Child->GetActorTransform());
+		}
+	}
 	TArray<AActor*> Children;
 	AActor* Built = Live->Construct(Children, Buildables->GetNewNetConstructionID());
 	const bool bBuilt = Built || (bLightweight && CountLightweights(GetWorld(), BuildClass) > Before);
@@ -992,7 +1005,7 @@ bool UAtlasSubsystem::ConstructPlace(FText& OutError, AActor** OutBuilt)
 	{
 		UE_LOG(LogFactoryAtlas, Warning, TEXT("Place: built %s but couldn't take its whole cost"), *GetNameSafe(Built ? static_cast<const UObject*>(Built) : static_cast<const UObject*>(BuildClass)));
 	}
-	Place.Built++;
+	Place.Built += 1 + RowPieces.Num();
 	if (OutBuilt)
 	{
 		*OutBuilt = Built;
@@ -1002,6 +1015,20 @@ bool UAtlasSubsystem::ConstructPlace(FText& OutError, AActor** OutBuilt)
 	if (Place.bRow && Place.Row.Num() > 1 && !Place.IsBlueprint())
 	{
 		GroupPlaced(Built, BuildClass, bLightweight, Where);
+		if (bLightweight)
+		{
+			for (const FTransform& Piece : RowPieces)
+			{
+				GroupPlaced(nullptr, BuildClass, true, Piece);
+			}
+		}
+		else if (!RowPieces.IsEmpty())
+		{
+			for (AActor* Child : Children)
+			{
+				GroupPlaced(Child, BuildClass, false, Where);
+			}
+		}
 	}
 	UE_LOG(LogFactoryAtlas, Display, TEXT("Place: built %s at %s%s"), *GetNameSafe(Built ? static_cast<const UObject*>(Built) : static_cast<const UObject*>(BuildClass)),
 		*Place.GhostTransform.GetLocation().ToCompactString(), Place.bSampled && !bLightweight ? TEXT(", settings to follow") : TEXT(""));
@@ -1259,13 +1286,15 @@ void UAtlasSubsystem::TickPlaceRow()
 		}
 		return;
 	}
+	// A foundation row is only checked spot by spot, after release too; once every spot is known, it is built in one go.
+	const bool bAtOnce = Place.bRowBuilding && IsFoundationRow();
 	if (!Place.Row.IsValidIndex(RowCursor))
 	{
 		RowCursor = INDEX_NONE;
 		for (int32 Index = 0; Index < Place.Row.Num(); Index++)
 		{
 			const EPlaceSpot State = Place.Row[Index].State;
-			if (State == EPlaceSpot::Unknown || (Place.bRowBuilding && State == EPlaceSpot::Valid))
+			if (State == EPlaceSpot::Unknown || (Place.bRowBuilding && !bAtOnce && State == EPlaceSpot::Valid))
 			{
 				RowCursor = Index;
 				RowStage = 0;
@@ -1276,6 +1305,10 @@ void UAtlasSubsystem::TickPlaceRow()
 		{
 			if (Place.bRowBuilding)
 			{
+				if (bAtOnce)
+				{
+					BuildPlaceRowAtOnce();
+				}
 				FinishPlaceRow(false);
 			}
 			return;
@@ -1328,7 +1361,7 @@ void UAtlasSubsystem::TickPlaceRow()
 		Block(FText::FromString(TEXT("The game put it somewhere else.")));
 		return;
 	}
-	if (!Place.bRowBuilding)
+	if (!Place.bRowBuilding || bAtOnce)
 	{
 		Spot.State = EPlaceSpot::Valid;
 		Spot.Reason = FText::GetEmpty();
@@ -1701,6 +1734,134 @@ bool UAtlasSubsystem::AimPlaceRowSpot(const FPlaceSpot& Spot)
 	Place.GhostYaw = FMath::DegreesToRadians(float(Transform.Rotator().Yaw));
 	Place.bHasGhost = true;
 	return true;
+}
+
+bool UAtlasSubsystem::IsFoundationRow() const
+{
+	if (!Place.bRow || Place.IsBlueprint() || Place.bManifold)
+	{
+		return false;
+	}
+	const TSubclassOf<AFGBuildable> Buildable = BuildableOf(Place.Recipe);
+	return Buildable && Buildable->IsChildOf<AFGBuildableFoundation>();
+}
+
+void UAtlasSubsystem::BuildPlaceRowAtOnce()
+{
+	AFGHologram* Live = PlaceHologram.Get();
+	UWorld* World = GetWorld();
+	TArray<int32> Spots;
+	for (int32 Index = 0; Index < Place.Row.Num(); Index++)
+	{
+		if (Place.Row[Index].State == EPlaceSpot::Valid)
+		{
+			Spots.Add(Index);
+		}
+	}
+	if (Spots.IsEmpty() || !Live || !World)
+	{
+		return;
+	}
+	const auto Fail = [this](FPlaceSpot& Spot, const FText& Reason)
+	{
+		Spot.State = EPlaceSpot::Blocked;
+		Spot.Reason = Reason;
+		Place.RowFailed++;
+		if (Place.RowReason.IsEmpty())
+		{
+			Place.RowReason = Reason;
+		}
+	};
+
+	// The hologram stands on the first spot, aimed as its check was, then pinned where that check left it.
+	FPlaceSpot& First = Place.Row[Spots[0]];
+	if (!AimPlaceRowSpot(First))
+	{
+		for (const int32 Index : Spots)
+		{
+			Fail(Place.Row[Index], Place.Reason);
+		}
+		return;
+	}
+	Live->SetActorTransform(First.Ghost);
+
+	// Each spot was checked on its own, so the whole row's cost is checked here: as many as can be paid for are built.
+	int32 Count = Spots.Num();
+	AFGCharacterPlayer* Player = BeltPlayer();
+	UFGInventoryComponent* Inventory = Player && Player->GetBuildGun() ? Player->GetBuildGun()->GetInventory() : nullptr;
+	if (Inventory && !Inventory->GetNoBuildCost())
+	{
+		AFGCentralStorageSubsystem* Depot = AFGCentralStorageSubsystem::Get(World);
+		for (const FItemAmount& Item : Live->GetCost(false))
+		{
+			if (Item.ItemClass && Item.Amount > 0)
+			{
+				const int32 Have = Inventory->GetNumItems(Item.ItemClass) + (Depot ? Depot->GetNumItemsFromCentralStorage(Item.ItemClass) : 0);
+				Count = FMath::Min(Count, Have / Item.Amount);
+			}
+		}
+	}
+	const FText Short = FText::FromString(TEXT("Not enough materials for the whole row."));
+	for (int32 Index = Count; Index < Spots.Num(); Index++)
+	{
+		Fail(Place.Row[Spots[Index]], Short);
+	}
+	if (Count == 0)
+	{
+		return;
+	}
+
+	// The other spots become children of the hologram, each where its own check settled, as Smart!'s Extend copies
+	// are; the build then places all of them.
+	TArray<int32> Pieces = { Spots[0] };
+	const TSubclassOf<UFGRecipe> Recipe(Place.Recipe);
+	for (int32 Index = 1; Index < Count; Index++)
+	{
+		FPlaceSpot& Spot = Place.Row[Spots[Index]];
+		const FTransform Ghost = Spot.Ghost;
+		const FName Name = MakeUniqueObjectName(World->GetCurrentLevel(), AFGHologram::StaticClass(), AtlasRowPieceTag);
+		AFGHologram* Child = AFGHologram::SpawnChildHologramFromRecipe(Live, Name, Recipe, Live->GetOwner(), Ghost.GetLocation(),
+			[Ghost](AFGHologram* New)
+			{
+				if (New)
+				{
+					New->SetActorRotation(Ghost.Rotator());
+					New->Tags.AddUnique(AtlasRowPieceTag);
+				}
+			});
+		if (!Child)
+		{
+			Fail(Spot, FText::FromString(TEXT("The game wouldn't make this piece.")));
+			continue;
+		}
+		Child->Tags.AddUnique(AtlasRowPieceTag);
+		Child->SetActorTransform(Ghost);
+		Child->SetActorHiddenInGame(false);
+		if (Place.bSampled && CopiedCustomization.IsSet())
+		{
+			if (AFGBuildableHologram* Buildable = Cast<AFGBuildableHologram>(Child))
+			{
+				Buildable->SetCustomizationData(CopiedCustomization.GetValue());
+			}
+		}
+		Pieces.Add(Spots[Index]);
+	}
+
+	FText Error;
+	if (!ConstructPlace(Error))
+	{
+		for (const int32 Index : Pieces)
+		{
+			Fail(Place.Row[Index], Error);
+		}
+		return;
+	}
+	for (const int32 Index : Pieces)
+	{
+		Place.Row[Index].State = EPlaceSpot::Built;
+		Place.RowBuilt++;
+	}
+	UE_LOG(LogFactoryAtlas, Display, TEXT("Place: built %d %s at once"), Pieces.Num(), *Place.Name.ToString());
 }
 
 bool UAtlasSubsystem::FindFoundationSideHit(const FVector& Spot, double BelowZ, const AFGHologram* Live, FHitResult& Out) const

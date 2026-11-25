@@ -77,8 +77,26 @@ namespace AtlasWireDetail
 		return Best;
 	}
 
-	/** The power connection on a building nearest a point, one with a free slot first. Hidden ones, such as a track's, don't count. */
-	UFGCircuitConnectionComponent* PickConnection(const AActor* Actor, const FVector& Near)
+	/** A connection that isn't a power connection, such as a circuit bridge's, takes any wire. */
+	EPowerConnectionType ConnectionType(const UFGCircuitConnectionComponent* Connection)
+	{
+		const UFGPowerConnectionComponent* Power = Cast<UFGPowerConnectionComponent>(Connection);
+		return Power ? Power->GetPowerConnectionType() : EPowerConnectionType::PCT_Any;
+	}
+
+	/** Whether a wire may join the two, as the game sees it: a power tower's top only takes another tower's top. */
+	bool CanWireTogether(const UFGCircuitConnectionComponent* A, const UFGCircuitConnectionComponent* B)
+	{
+		const EPowerConnectionType TypeA = ConnectionType(A);
+		const EPowerConnectionType TypeB = ConnectionType(B);
+		return TypeA == TypeB || TypeA == EPowerConnectionType::PCT_Any || TypeB == EPowerConnectionType::PCT_Any;
+	}
+
+	/**
+	 * The power connection on a building nearest a point, one with a free slot first. Hidden ones, such as a track's,
+	 * don't count. With CompatibleWith, only connections a wire from it could reach are picked.
+	 */
+	UFGCircuitConnectionComponent* PickConnection(const AActor* Actor, const FVector& Near, const UFGCircuitConnectionComponent* CompatibleWith = nullptr)
 	{
 		if (!Actor)
 		{
@@ -90,7 +108,7 @@ namespace AtlasWireDetail
 		bool bBestFree = false;
 		for (UFGCircuitConnectionComponent* Connection : Connections)
 		{
-			if (!Connection || Connection->IsHidden())
+			if (!Connection || Connection->IsHidden() || (CompatibleWith && !CanWireTogether(Connection, CompatibleWith)))
 			{
 				continue;
 			}
@@ -324,6 +342,24 @@ void UAtlasSubsystem::ResolveWireTarget()
 	const FVector Cursor = UvToWorld(Uv, Actor ? Actor->GetActorLocation().Z : Wire.StartLocation.Z);
 	UFGCircuitConnectionComponent* Connection = PickConnection(Actor, Cursor);
 	const bool bOnStart = Wire.bHasStart && Actor && Actor == Wire.StartOwner.Get();
+	UFGCircuitConnectionComponent* Start = Wire.bHasStart ? Wire.Start.Get() : nullptr;
+	if (Connection && !bOnStart && Start && !CanWireTogether(Connection, Start))
+	{
+		// A power tower has two kinds of connection: the top only takes other towers, the bottom everything else.
+		// Pick the target's connection that fits the start, or else move the start to the one that fits the target,
+		// so a chain that went tower to tower can go on to a building from that tower's bottom.
+		if (UFGCircuitConnectionComponent* Fits = PickConnection(Actor, Cursor, Start))
+		{
+			Connection = Fits;
+		}
+		else if (UFGCircuitConnectionComponent* Moved = PickConnection(Wire.StartOwner.Get(), Connection->GetComponentLocation(), Connection);
+			Moved && Moved != Start && Moved->GetNumFreeConnections() > 0)
+		{
+			UE_LOG(LogFactoryAtlas, Display, TEXT("Wire: start moved to %s on %s to reach %s"), *Moved->GetName(),
+				*GetNameSafe(Wire.StartOwner.Get()), *GetNameSafe(Actor));
+			SetWireStart(Moved);
+		}
+	}
 
 	const bool bHasTarget = Connection && !bOnStart;
 	const bool bHasGround = !bHasTarget && !bOnStart;
@@ -527,9 +563,17 @@ void UAtlasSubsystem::ValidateWire()
 	}
 
 	const bool bSnapped = !Wire.bHasTarget || IsSnappedTo(Live, 1, Wire.Target.Get());
+	// The game lets a hologram through with ends a wire can't join, and then builds an automatic pole to make up
+	// for it, inside the building aimed at. Nothing like that is allowed here.
+	const bool bFits = !Wire.bHasTarget || (Live->GetConnection(0) && Live->GetConnection(1) && CanWireTogether(Live->GetConnection(0), Live->GetConnection(1)));
 	Wire.bReady = true;
 	Wire.bClipping = false;
-	if (bSnapped && Live->CanConstruct())
+	if (!bFits)
+	{
+		Wire.bValid = false;
+		Wire.Reason = FText::FromString(TEXT("Those connections can't be wired together. A power tower's top only links to other towers."));
+	}
+	else if (bSnapped && Live->CanConstruct())
 	{
 		Wire.bValid = true;
 		Wire.Reason = FText::GetEmpty();
@@ -662,6 +706,55 @@ void UAtlasSubsystem::BuildWire()
 		SpawnWireHologram();
 		return;
 	}
+
+	// What was built must be what was picked: a wire whose ends are on the start building and the target (or the
+	// one new pole when wiring to the ground), and nothing else. Otherwise it's taken down again before it's paid
+	// for, wire first so both ends let go of it, then anything the game built alongside it.
+	{
+		AFGBuildableWire* BuiltWire = Cast<AFGBuildableWire>(Built);
+		const UFGCircuitConnectionComponent* EndA = BuiltWire ? BuiltWire->GetConnection(0) : nullptr;
+		const UFGCircuitConnectionComponent* EndB = BuiltWire ? BuiltWire->GetConnection(1) : nullptr;
+		const AActor* OwnerA = EndA ? EndA->GetOwner() : nullptr;
+		const AActor* OwnerB = EndB ? EndB->GetOwner() : nullptr;
+		const AActor* WantStart = Wire.StartOwner.Get();
+		int32 Extra = 0;
+		const AActor* NewPole = nullptr;
+		for (const AActor* Child : Children)
+		{
+			if (Child && Child != Built)
+			{
+				Extra++;
+				NewPole = Child;
+			}
+		}
+		const AActor* WantEnd = bToGround ? NewPole : Wire.Target.Get();
+		const bool bRight = BuiltWire && OwnerA && OwnerB && WantStart && WantEnd
+			&& ((OwnerA == WantStart && OwnerB == WantEnd) || (OwnerA == WantEnd && OwnerB == WantStart))
+			&& Extra == (bToGround ? 1 : 0);
+		if (!bRight)
+		{
+			UE_LOG(LogFactoryAtlas, Warning, TEXT("Wire: %s joined %s and %s (wanted %s and %s) with %d extra buildings; taken down"),
+				*GetNameSafe(Built), *GetNameSafe(OwnerA), *GetNameSafe(OwnerB), *GetNameSafe(WantStart),
+				bToGround ? TEXT("a new pole") : *GetNameSafe(WantEnd), Extra);
+			if (BuiltWire)
+			{
+				BuiltWire->Disconnect();
+			}
+			Built->Destroy();
+			for (AActor* Child : Children)
+			{
+				if (IsValid(Child) && Child != Built)
+				{
+					Child->Destroy();
+				}
+			}
+			ShowToast(FText::FromString(TEXT("The game built that power line to the wrong place, so it was taken down. Nothing was paid.")), true);
+			PlayClipboardSound(EClipboardSound::Error);
+			SpawnWireHologram();
+			return;
+		}
+	}
+
 	if (!PayBuildCost(Cost))
 	{
 		UE_LOG(LogFactoryAtlas, Warning, TEXT("Wire: built %s but couldn't take its whole cost"), *Built->GetName());
@@ -1225,6 +1318,8 @@ void UAtlasSubsystem::ConnectPicked()
 			Skipped++;
 			continue;
 		}
+		OnBuildableAdded(Built); // The game told the map before the wire had ends, so it was skipped then
+
 		if (!PayBuildCost(Planned.Cost))
 		{
 			UE_LOG(LogFactoryAtlas, Warning, TEXT("Connect: built %s but couldn't take its whole cost"), *Built->GetName());

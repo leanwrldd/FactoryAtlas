@@ -58,6 +58,19 @@ namespace Atlas
 	// Buildings in the way of a measure tool copy, drawn in red over the map.
 	constexpr int32 BlockedType = 1018;
 
+	/**
+	 * Building silhouettes: one cell of the shape atlas per type, cell index = type id, row by row. A cell is a
+	 * mask of the building seen from above, ShapeInner pixels a side inside an empty border of ShapePad, laid out
+	 * in the record's own frame (X along the record's long side). A cell left white draws as a plain box.
+	 * The material reads it in create_assets.py; the numbers there must match these.
+	 */
+	constexpr int32 ShapeCell = 64;
+	constexpr int32 ShapePad = 4;
+	constexpr int32 ShapeInner = ShapeCell - ShapePad * 2;
+	constexpr int32 ShapeCellsPerRow = 32;
+	constexpr int32 ShapeAtlasPixels = ShapeCell * ShapeCellsPerRow;
+	constexpr int32 ShapeMips = 4; // Enough for the material, which clamps to mip 2 so cells don't bleed
+
 	/** The game's production indicator, as a status light shows it. 0 means no light. */
 	enum class EStatusLight : uint8 { None = 0, Producing = 1, Overclocked = 2, Standby = 3, Error = 4, Count };
 
@@ -229,6 +242,16 @@ namespace Atlas
 			Paint = ((C & 15) << 4) | (D & 15);
 		}
 	};
+
+	/**
+	 * A building's record redrawn as an overlay: the hover highlight, the selection, a blocked or marked building.
+	 * Overlay types ignore the height filter, so their height bits carry the building's own type instead, which
+	 * the material uses to give the overlay the building's silhouette.
+	 */
+	inline FVector4f AsOverlay(const FDecoded& Source, int32 OverlayType)
+	{
+		return Encode(Source.X, Source.Y, Source.Type, Source.HalfX, Source.HalfY, Source.Angle, OverlayType, 0);
+	}
 
 	inline int32 DecodeZ(const FVector4f& R)
 	{

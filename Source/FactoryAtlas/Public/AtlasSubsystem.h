@@ -18,6 +18,9 @@ class AFGBuildableManufacturer;
 class AFGGameState;
 class UFGBlueprintDescriptor;
 class UTexture2D;
+class USceneCaptureComponent2D;
+class UStaticMesh;
+class UTextureRenderTarget2D;
 class USoundBase;
 struct FFactoryCustomizationData;
 struct FRuntimeBuildableInstanceData;
@@ -28,7 +31,8 @@ namespace Atlas
 	enum class EClipboardSound : uint8 { Copy, Paste, Error, Count };
 
 	/** SplineComponent is for paths built from a plain spline component, such as truck paths. */
-	enum class EKind : uint8 { Box, Spline, SplineComponent, Wire, Beam, Skip };
+	/** PointArray: a mod's own spline, kept in an mSplinePoints array of { Location, Tangent } (Road Maker roads). */
+	enum class EKind : uint8 { Box, Spline, SplineComponent, PointArray, Wire, Beam, Skip };
 
 	struct FType
 	{
@@ -37,6 +41,7 @@ namespace Atlas
 		ECategory Category = ECategory::Other;
 		EKind Kind = EKind::Box;
 		float HalfWidthCm = 0.f; // Splines, wires and beams
+		const FArrayProperty* PointArray = nullptr; // EKind::PointArray only
 		FVector Center = FVector::ZeroVector;
 		FVector2f Half = FVector2f(100.f, 100.f);
 		float HalfZCm = 0.f; // Half the box's height; records keep its centre, so a floor's top is centre plus this
@@ -265,6 +270,16 @@ namespace Atlas
 	};
 
 	struct FRenderJob;
+	struct FShapeJob;
+
+	/** Sets a scene capture up to look straight down at a show-only list of buildings, the same way every time. */
+	void ConfigureTopDownCapture(USceneCaptureComponent2D& Capture, UTextureRenderTarget2D* Target);
+
+	/**
+	 * Every static mesh a buildable class draws, with its transform relative to the actor: the lightweight instance
+	 * list most buildings are drawn from, or the class's mesh component templates when it has none.
+	 */
+	void ForEachTemplateMesh(UClass* Class, TFunctionRef<void(UStaticMesh*, const FTransform&)> Visit);
 
 	/** Which way a measure box's copies run, as seen on the map. */
 	enum class EMeasureDirection : uint8 { Right, Down, Left, Up, Count };
@@ -575,6 +590,12 @@ public:
 	void OnMapOpened();
 	/** A view's map went away: lets go of any port, wire, hologram or drag it was holding. */
 	void OnMapClosed(Atlas::EView View);
+	/**
+	 * The game's own map opened or closed. Opening it makes the game put the build gun's building, blueprint,
+	 * dismantle or paint mode away; Atlas gives it back when the map closes (AtlasBuildGunMemory.cpp).
+	 */
+	void OnGameMapShown();
+	void OnGameMapHidden();
 	void EnsureScanned();
 	void Pump();
 	bool IsScanned() const { return bScanned; }
@@ -749,6 +770,8 @@ public:
 
 	UTexture2D* GetPalette();
 	void FlushPalette();
+	/** The building silhouettes, one cell per type; see AtlasTypes.h. Made on first use, filled in as types appear. */
+	UTexture2D* GetShapes();
 
 	/** Changes whenever the list of building types or their counts change; each menu keeps the one it built. */
 	uint32 GetMenuVersion();
@@ -1284,6 +1307,13 @@ private:
 	void PickRowFloor();
 	/** Aims the hologram where the row's first piece went, then moves it along the row to Spot, keeping its height. */
 	bool AimPlaceRowSpot(const Atlas::FPlaceSpot& Spot);
+	/** A row of foundations, which is built in one go rather than piece by piece. */
+	bool IsFoundationRow() const;
+	/**
+	 * Builds every checked spot of a foundation row at once, as Smart!'s Extend does: the hologram stands on the first
+	 * spot and carries a child for each of the others, so one build places the lot, and the row becomes one group.
+	 */
+	void BuildPlaceRowAtOnce();
 	void ValidatePlace();
 	void BuildPlace();
 	void TakeInHand(Atlas::EView View, UClass* Recipe, bool bSampled);
@@ -1292,6 +1322,27 @@ private:
 	/** A map view was just opened: the build gun's blueprint, if any, goes in hand there. */
 	void OnMapOpened(Atlas::EView View);
 	FTSTicker::FDelegateHandle MapOpenTicker;
+
+public:
+	/** What the build gun was doing: a state (EBuildGunState) and the recipe and blueprint that go with it. */
+	struct FBuildGunMemory
+	{
+		uint8 State = 0;              // EBuildGunState::BGS_NONE: nothing to give back
+		TWeakObjectPtr<UClass> Recipe; // The build recipe, or in paint mode the customization recipe
+		TWeakObjectPtr<class UFGBlueprintDescriptor> Blueprint;
+		uint64 Frame = 0;             // When it was last seen
+	};
+private:
+	FBuildGunMemory BuildGunSeen;   // Kept up to date every frame while the game's map is closed
+	FBuildGunMemory BuildGunHeld;   // Taken from BuildGunSeen when the map opened, given back when it closes
+	uint64 BuildGunIdleFrames = 0;  // Frames the gun has been away or idle with no map open
+	bool bGameMapShown = false;
+	int32 BuildGunRestoreWait = 0;  // Frames left before giving it back, so the game is done closing the map first
+	void RestoreBuildGun();
+	FTSTicker::FDelegateHandle BuildGunTicker;
+	bool TickBuildGunMemory();
+	void StartBuildGunMemory();
+	void StopBuildGunMemory();
 	/** Selects Actor, runs Action on it, then puts the previous selection back, like a Ctrl-click does. */
 	bool ActOnActor(AFGBuildable* Actor, TFunctionRef<void()> Action);
 
@@ -1304,6 +1355,24 @@ private:
 	void StopRenderExport(bool bFailed);
 	TSharedPtr<Atlas::FRenderJob> RenderJob;
 	FTSTicker::FDelegateHandle RenderTicker;
+
+	// Building silhouettes (AtlasShapes.cpp): each machine seen from above, captured once per type off the map
+	// and cached on disk, one cell of the shape atlas per type. The map material cuts each building's box to it.
+	void QueueShape(int32 TypeId);
+	bool TickShapes(float DeltaSeconds);
+	void StopShapes();
+	void WriteShapeCell(int32 TypeId, const TArray<uint8>& Inner);
+	void LoadShapeCache();
+	void SaveShapeCache() const;
+	UPROPERTY(Transient)
+	TObjectPtr<UTexture2D> Shapes;
+	TArray<int32> ShapeQueue;
+	TSharedPtr<Atlas::FShapeJob> ShapeJob;
+	FTSTicker::FDelegateHandle ShapeTicker;
+	/** By class path: the cell's inner mask, or empty for a type that stays a box. */
+	TMap<FString, TArray<uint8>> ShapeCache;
+	bool bShapeCacheLoaded = false;
+	bool bShapeCacheDirty = false;
 
 	FVector2f MapOrigin[int32(Atlas::EView::Count)] = {};
 	FVector2f MapScale[int32(Atlas::EView::Count)] = {};

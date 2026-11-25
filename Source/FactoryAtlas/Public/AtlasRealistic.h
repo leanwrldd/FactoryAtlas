@@ -46,9 +46,6 @@ public:
 
 namespace Atlas::Realistic
 {
-	/** Shown on the map while the layer is on, and next to its setting. The permission to use it asked for this. */
-	extern const TCHAR* const Credit;
-
 	/**
 	 * Draws the realistic layer for a view whose map UV 0..1 spans Origin to Origin + Scale in paint space.
 	 * Tiles are clipped to the map rectangle and the culling rect, streamed in as they come into view, and
@@ -57,9 +54,6 @@ namespace Atlas::Realistic
 	 * so the caller can show something else.
 	 */
 	int32 Paint(FVector2f Origin, FVector2f Scale, const FSlateRect& CullingRect, FSlateWindowElementList& Out, int32 LayerId);
-
-	/** The credit line, in the bottom-left corner of Area. DrawScale is the view's DPI scale. */
-	void PaintCredit(const FSlateRect& Area, float DrawScale, FSlateWindowElementList& Out, int32 LayerId);
 
 	/** False once a level failed to load: the build was made without the imagery. */
 	bool IsAvailable();

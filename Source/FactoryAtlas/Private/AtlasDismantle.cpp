@@ -434,7 +434,7 @@ void UAtlasSubsystem::RefreshDismantle()
 		for (const FVector4f& Record : Shown[Index].Records)
 		{
 			const FDecoded Decoded(Record);
-			DismantleRecords.Add(Encode(Decoded.X, Decoded.Y, Decoded.Z, Decoded.HalfX, Decoded.HalfY, Decoded.Angle, bRed ? BlockedType : HighlightType, 0));
+			DismantleRecords.Add(AsOverlay(Decoded, bRed ? BlockedType : HighlightType));
 		}
 	}
 	DismantleVersion++;

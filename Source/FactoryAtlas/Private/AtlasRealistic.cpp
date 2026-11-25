@@ -61,11 +61,6 @@ TConstArrayView<uint8> UAtlasTileSet::GetTile(int32 X, int32 Y) const
 	return TConstArrayView<uint8>(Data.GetData() + Start, End - Start);
 }
 
-namespace Atlas::Realistic
-{
-	const TCHAR* const Credit = TEXT("Realistic map imagery © Satisfactory Calculator (satisfactory-calculator.com), used with permission");
-}
-
 // Named, not anonymous: unity builds put this file next to others with helpers of the same names.
 namespace AtlasRealisticDetail
 {
@@ -544,21 +539,6 @@ namespace Atlas::Realistic
 		}
 		// Nothing decoded yet for this part of the map: let the caller show its own terrain meanwhile.
 		return Drawn > 0 ? Layer : INDEX_NONE;
-	}
-
-	void PaintCredit(const FSlateRect& Area, float DrawScale, FSlateWindowElementList& Out, int32 LayerId)
-	{
-		using namespace AtlasRealisticDetail;
-		static const FSlateFontInfo Font = FCoreStyle::GetDefaultFontStyle("Regular", 8);
-		const float Inset = 10.f * DrawScale;
-		const float Height = 14.f * DrawScale;
-		const FVector2f Where(Area.Left + Inset, Area.Bottom - Inset - Height);
-		const FVector2f Size(Area.GetSize().X - Inset * 2.f, Height);
-		const FString Text(Credit);
-		FSlateDrawElement::MakeText(Out, LayerId, FPaintGeometry(Where + FVector2f(1.f, 1.f) * DrawScale, Size, DrawScale), Text, Font,
-			ESlateDrawEffect::None, FLinearColor(0.f, 0.f, 0.f, 0.75f));
-		FSlateDrawElement::MakeText(Out, LayerId + 1, FPaintGeometry(Where, Size, DrawScale), Text, Font,
-			ESlateDrawEffect::None, FLinearColor(0.92f, 0.93f, 0.94f, 0.9f));
 	}
 
 	bool IsAvailable()

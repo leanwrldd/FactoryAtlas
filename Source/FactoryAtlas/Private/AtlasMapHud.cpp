@@ -4221,14 +4221,9 @@ private:
 			]
 			+ SVerticalBox::Slot().AutoHeight().Padding(FMargin(0.f, 4.f, 0.f, 0.f))
 			[
-				// The imagery is used with permission, on condition it is credited.
 				SNew(STextBlock).Font(Style.FontSmall).ColorAndOpacity(FSlateColor(TextDim)).AutoWrapText(true)
-				.Text_Lambda([]()
-				{
-					return FText::FromString(Realistic::IsAvailable() ? Realistic::Credit
-						: TEXT("This build of Atlas was made without the realistic imagery."));
-				})
-				.Visibility_Lambda([]() { return Sub() && Sub()->GetSettings().bRealisticTerrain ? EVisibility::Visible : EVisibility::Collapsed; })
+				.Text(FText::FromString(TEXT("This build of Atlas was made without the realistic imagery.")))
+				.Visibility_Lambda([]() { return Sub() && Sub()->GetSettings().bRealisticTerrain && !Realistic::IsAvailable() ? EVisibility::Visible : EVisibility::Collapsed; })
 			]
 			+ SVerticalBox::Slot().AutoHeight().Padding(FMargin(0.f, 10.f, 0.f, 3.f))[Heading(TEXT("Zoom limit"))]
 			+ SVerticalBox::Slot().AutoHeight()
@@ -4262,22 +4257,13 @@ private:
 					{
 						return FText::GetEmpty();
 					}
-					const Atlas::FSettings& S = Sub()->GetSettings();
-					FString Text;
-					if (S.bExportRendered)
-					{
-						Text = TEXT("Every building as the game draws it, seen from above. Takes a few minutes, and the game stutters until it is done.");
-					}
-					if (S.ExportSize == 32768)
-					{
-						Text += Text.IsEmpty() ? TEXT("") : TEXT(" ");
-						Text += TEXT("A 32K image is a gigapixel; not every image viewer opens one.");
-					}
-					return FText::FromString(Text);
+					return Sub()->GetSettings().ExportSize == 32768
+						? FText::FromString(TEXT("A 32K image is a gigapixel; not every image viewer opens one."))
+						: FText::GetEmpty();
 				})
 				.Visibility_Lambda([]()
 				{
-					return Sub() && (Sub()->GetSettings().bExportRendered || Sub()->GetSettings().ExportSize == 32768) ? EVisibility::Visible : EVisibility::Collapsed;
+					return Sub() && Sub()->GetSettings().ExportSize == 32768 ? EVisibility::Visible : EVisibility::Collapsed;
 				})
 			]
 			+ SVerticalBox::Slot().AutoHeight().Padding(FMargin(0.f, 6.f, 0.f, 0.f))

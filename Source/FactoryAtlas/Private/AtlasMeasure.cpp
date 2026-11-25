@@ -570,7 +570,7 @@ void UAtlasSubsystem::UpdateMeasureStats(EView View)
 						bBlocked = true;
 						if (HitSet.Num() < MaxHits)
 						{
-							const FVector4f Hit = Encode(Record.X, Record.Y, Record.Z, Record.HalfX, Record.HalfY, Record.Angle, BlockedType, 0);
+							const FVector4f Hit = AsOverlay(Record, BlockedType);
 							bool bAlready = false;
 							HitSet.Add(Hit, &bAlready);
 							if (!bAlready)

@@ -4,6 +4,7 @@
 #include "AtlasMapPainter.h"
 #include "AtlasTypes.h"
 #include "Blueprint/UserWidget.h"
+#include "Containers/Ticker.h"
 #include "AtlasMapLayer.generated.h"
 
 class UAtlasSubsystem;
@@ -29,7 +30,15 @@ private:
 	void UpdateHover(UAtlasSubsystem& Atlas, const FGeometry& Geometry, float PixelsPerMetre);
 	void ApplyZoomLimit(int32 Factor);
 
+	/**
+	 * Road Maker (ficsit.app/mod/RoadMaker) draws its roads in its own layer in the same overlay, which lands under
+	 * this one and so under our terrain and buildings. Moves it to just above this layer, still under the game's
+	 * icons. Runs from the core ticker, since the overlay must not change while it paints. Returns true when done.
+	 */
+	bool RaiseRoadMakerLayer();
+
 	FAtlasMapPainter Painter;
+	FTSTicker::FDelegateHandle RoadMakerTicker;
 
 	/** Widget_Map and Widget_MapContainer, which own the zoom limit. */
 	TArray<TWeakObjectPtr<UUserWidget>> ZoomOwners;

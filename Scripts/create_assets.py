@@ -34,7 +34,7 @@ else:
 
 mat.set_editor_property("material_domain", unreal.MaterialDomain.MD_UI)
 mat.set_editor_property("blend_mode", unreal.BlendMode.BLEND_TRANSLUCENT)
-mat.set_editor_property("num_customized_u_vs", 4)
+mat.set_editor_property("num_customized_u_vs", 5)
 
 # Field layout is documented in AtlasTypes.h.
 #
@@ -85,6 +85,16 @@ CODE_LOCAL = DECODE + "return C * ext;"
 CODE_HALF = DECODE + "return ph;"
 CODE_COLOR_RG = DECODE + "return color.rg;"
 CODE_COLOR_B = DECODE + "return float2(color.b, circle + (marker + st) * (2.0 + hollow) - path);"
+# The type whose silhouette to cut the box to. A highlight (1023) or blocked (1018) overlay carries its building's
+# type in the height bits instead, since those ignore the height filter; see AsOverlay in AtlasTypes.h.
+CODE_SHAPE = DECODE + """
+float overlay = (abs(type - 1023.0) < 0.5 || abs(type - 1018.0) < 0.5) ? 1.0 : 0.0;
+return float2(overlay > 0.5 ? zv : type, 0.0);
+"""
+
+# Shape atlas layout, matching AtlasTypes.h: ShapeCell, ShapePad, ShapeInner, ShapeCellsPerRow, ShapeAtlasPixels.
+# HALFINNER goes first, since replacing INNER would otherwise eat it.
+SHAPE = {"HALFINNER": "28.0", "CELL": "64.0", "PAD": "4.0", "INNER": "56.0", "ROW": "32.0", "ATLAS": "2048.0"}
 
 CODE_COLOR = """
 float3 c = float3(RG.x, RG.y, BA.x);
@@ -112,9 +122,29 @@ if (BA.y < -0.5)
 }
 float2 d = H - abs(L);
 float cov = saturate(d.x + 0.5) * saturate(d.y + 0.5);
-if (Outlines > 0.5 && min(H.x, H.y) > 2.5) { c *= lerp(0.6, 1.0, saturate(min(d.x, d.y) / 1.25)); }
+float inside = min(d.x, d.y);
+float minH = min(H.x, H.y);
+// Machines are cut to their outline from above: one cell of the shape atlas per type, a mask inside an empty
+// border, and a cell left white is a plain box. Below a few pixels the box comes back, where an outline would
+// only flicker. Mips stop at 2 so neighbouring cells don't bleed in.
+float shaped = saturate((minH - 3.0) / 3.0);
+if (shaped > 0.0 && T.x < 979.5)
+{
+    float2 cell = float2(fmod(T.x, ROW), floor(T.x / ROW));
+    float2 f = saturate(L / H * 0.5 + 0.5);
+    float2 uv = (cell * CELL + PAD + f * INNER) / ATLAS;
+    float m = Shapes.SampleLevel(ShapesSampler, uv, clamp(log2(HALFINNER / minH), 0.0, 2.0)).r;
+    // The mask's edge is about a texel wide. Scaled to screen pixels it stays crisp however far in the map zooms,
+    // and gives a distance to the edge for the outline.
+    float s = (m - 0.5) * max(minH / HALFINNER, 1.0);
+    cov *= lerp(1.0, saturate(s + 0.5), shaped);
+    inside = lerp(inside, min(inside, s), shaped);
+}
+if (Outlines > 0.5 && minH > 2.5) { c *= lerp(0.6, 1.0, saturate(inside / 1.25)); }
 return float4(c, cov * Opacity);
 """
+for k, v in SHAPE.items():
+    CODE_COLOR = CODE_COLOR.replace(k, v)
 
 y = [0]
 
@@ -162,6 +192,9 @@ opacity = param("Opacity", 1.0)
 status_mode = param("StatusMode", 0.0)
 palette = node(unreal.MaterialExpressionTextureObjectParameter, parameter_name="Palette",
                texture=unreal.load_asset("/Engine/EngineResources/WhiteSquareTexture"))
+# Replaced at runtime by the shape atlas (UAtlasSubsystem::GetShapes). White everywhere means every building is a box.
+shapes = node(unreal.MaterialExpressionTextureObjectParameter, parameter_name="Shapes",
+              texture=unreal.load_asset("/Engine/EngineResources/WhiteSquareTexture"))
 vs = {"S": scale, "O": offset, "C": corner, "A": a, "B": b, "ZMin": zmin, "ZMax": zmax, "PaintMode": paint_mode,
       "StatusMode": status_mode, "Pal": palette}
 
@@ -170,9 +203,11 @@ local = custom("Pixel offset from centre", CODE_LOCAL, Out.CMOT_FLOAT2, vs)
 half = custom("Half size in pixels", CODE_HALF, Out.CMOT_FLOAT2, vs)
 color_rg = custom("Colour red and green", CODE_COLOR_RG, Out.CMOT_FLOAT2, vs)
 color_b = custom("Colour blue", CODE_COLOR_B, Out.CMOT_FLOAT2, vs)
+shape = custom("Silhouette type", CODE_SHAPE, Out.CMOT_FLOAT2, vs)
 
-ps_local, ps_half, ps_rg, ps_b = uv(0), uv(1), uv(2), uv(3)
-color = custom("Colour and coverage", CODE_COLOR, Out.CMOT_FLOAT4, {"L": ps_local, "H": ps_half, "RG": ps_rg, "BA": ps_b, "Outlines": outlines, "Opacity": opacity})
+ps_local, ps_half, ps_rg, ps_b, ps_shape = uv(0), uv(1), uv(2), uv(3), uv(4)
+color = custom("Colour and coverage", CODE_COLOR, Out.CMOT_FLOAT4, {"L": ps_local, "H": ps_half, "RG": ps_rg, "BA": ps_b, "T": ps_shape,
+                                                                    "Outlines": outlines, "Opacity": opacity, "Shapes": shapes})
 rgb = node(unreal.MaterialExpressionComponentMask, r=True, g=True, b=True, a=False)
 alpha = node(unreal.MaterialExpressionComponentMask, r=False, g=False, b=False, a=True)
 mel.connect_material_expressions(color, "", rgb, "")
@@ -188,6 +223,7 @@ ok = [
     tools_cls.connect_customized_uv(mat, half, 1),
     tools_cls.connect_customized_uv(mat, color_rg, 2),
     tools_cls.connect_customized_uv(mat, color_b, 3),
+    tools_cls.connect_customized_uv(mat, shape, 4),
 ]
 unreal.log(f"ATLAS: connected {ok}")
 

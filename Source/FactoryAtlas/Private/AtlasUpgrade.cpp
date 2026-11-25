@@ -396,7 +396,7 @@ void UAtlasSubsystem::RefreshUpgradeRecords()
 				for (const FVector4f& Record : Target.Records)
 				{
 					const FDecoded Decoded(Record);
-					UpgradeRecords.Add(Encode(Decoded.X, Decoded.Y, Decoded.Z, Decoded.HalfX, Decoded.HalfY, Decoded.Angle, HighlightType, 0));
+					UpgradeRecords.Add(AsOverlay(Decoded, HighlightType));
 				}
 			}
 		}

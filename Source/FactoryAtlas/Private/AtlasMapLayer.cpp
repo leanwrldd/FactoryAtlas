@@ -7,6 +7,7 @@
 #include "Components/Image.h"
 #include "FactoryAtlas.h"
 #include "Framework/Application/SlateApplication.h"
+#include "Widgets/SOverlay.h"
 
 using namespace Atlas;
 
@@ -28,6 +29,7 @@ void UAtlasMapLayer::NativeConstruct()
 	if (UAtlasSubsystem* Atlas = UAtlasSubsystem::GetActive())
 	{
 		Atlas->OnMapOpened();
+		Atlas->OnGameMapShown();
 		Atlas->MinimizePanelForBasic();
 	}
 
@@ -41,6 +43,13 @@ void UAtlasMapLayer::NativeConstruct()
 		}
 	}
 	AppliedZoomFactor = 0;
+
+	// Road Maker adds its layer whenever it notices the map, so look for a few seconds.
+	FTSTicker::GetCoreTicker().RemoveTicker(RoadMakerTicker);
+	RoadMakerTicker = FTSTicker::GetCoreTicker().AddTicker(FTickerDelegate::CreateWeakLambda(this, [this, Tries = 0](float) mutable
+	{
+		return !RaiseRoadMakerLayer() && ++Tries < 40;
+	}), 0.25f);
 
 	// The game's map image, lent to the separate map window, which has no map of its own to draw on.
 	// Its brush changes after construction, so it is read again while painting.
@@ -59,12 +68,15 @@ void UAtlasMapLayer::NativeConstruct()
 void UAtlasMapLayer::NativeDestruct()
 {
 	UE_LOG(LogFactoryAtlas, Display, TEXT("[frame %llu] Map layer destructed"), GFrameCounter);
+	FTSTicker::GetCoreTicker().RemoveTicker(RoadMakerTicker);
+	RoadMakerTicker.Reset();
 	Painter.Reset();
 	if (UAtlasSubsystem* Atlas = UAtlasSubsystem::GetActive())
 	{
 		Atlas->ClearHover(EView::Game);
 		Atlas->SetPointerOverPanel(false, EView::Game);
 		Atlas->OnMapClosed(EView::Game);
+		Atlas->OnGameMapHidden();
 	}
 	Super::NativeDestruct();
 }
@@ -89,6 +101,85 @@ void UAtlasMapLayer::ApplyZoomLimit(int32 Factor)
 		Property->SetFloatingPointPropertyValue(Property->ContainerPtrToValuePtr<void>(Widget), Base * Factor);
 		UE_LOG(LogFactoryAtlas, Display, TEXT("Zoom limit on %s: %.0f (game default %.0f)"), *Widget->GetClass()->GetName(), Base * Factor, Base);
 	}
+}
+
+namespace AtlasLayerDetail
+{
+	bool HoldsWidgetOfType(const TSharedRef<SWidget>& Widget, const FName Type, int32 Depth)
+	{
+		if (Widget->GetType() == Type)
+		{
+			return true;
+		}
+		FChildren* Children = Depth > 0 ? Widget->GetChildren() : nullptr;
+		for (int32 i = 0; Children && i < Children->Num(); i++)
+		{
+			if (HoldsWidgetOfType(Children->GetChildAt(i), Type, Depth - 1))
+			{
+				return true;
+			}
+		}
+		return false;
+	}
+}
+
+bool UAtlasMapLayer::RaiseRoadMakerLayer()
+{
+	static const FName OverlayType(TEXT("SOverlay"));
+	static const FName RoadsType(TEXT("SRMMapRoadsLayer"));
+
+	// Our own widget, and the overlay slot that holds it.
+	TSharedPtr<SWidget> Mine = GetCachedWidget();
+	TSharedPtr<SWidget> Parent = Mine ? Mine->GetParentWidget() : nullptr;
+	for (int32 Depth = 0; Parent && Parent->GetType() != OverlayType && Depth < 4; Depth++)
+	{
+		Mine = Parent;
+		Parent = Parent->GetParentWidget();
+	}
+	if (!Parent || Parent->GetType() != OverlayType)
+	{
+		return false;
+	}
+	SOverlay& Overlay = static_cast<SOverlay&>(*Parent);
+	FChildren* Children = Overlay.GetChildren();
+
+	int32 MineIndex = INDEX_NONE;
+	int32 RoadsIndex = INDEX_NONE;
+	for (int32 i = 0; i < Children->Num(); i++)
+	{
+		const TSharedRef<SWidget> Child = Children->GetChildAt(i);
+		if (Child == Mine)
+		{
+			MineIndex = i;
+		}
+		else if (RoadsIndex == INDEX_NONE && AtlasLayerDetail::HoldsWidgetOfType(Child, RoadsType, 4))
+		{
+			RoadsIndex = i;
+		}
+	}
+	if (MineIndex == INDEX_NONE || RoadsIndex == INDEX_NONE)
+	{
+		return false; // Road Maker not installed, or its layer not added yet
+	}
+	if (RoadsIndex > MineIndex)
+	{
+		UE_LOG(LogFactoryAtlas, Display, TEXT("Road Maker's map layer is already above Atlas (slot %d, ours %d)"), RoadsIndex, MineIndex);
+		return true;
+	}
+
+	const SOverlay::FOverlaySlot& MineSlot = static_cast<const SOverlay::FOverlaySlot&>(Children->GetSlotAt(MineIndex));
+	const SOverlay::FOverlaySlot& RoadsSlot = static_cast<const SOverlay::FOverlaySlot&>(Children->GetSlotAt(RoadsIndex));
+	const int32 ZOrder = MineSlot.GetZOrder();
+	const FMargin RoadsPadding = RoadsSlot.GetPadding();
+	const EHorizontalAlignment HAlign = RoadsSlot.GetHorizontalAlignment();
+	const EVerticalAlignment VAlign = RoadsSlot.GetVerticalAlignment();
+	const TSharedRef<SWidget> Roads = Children->GetChildAt(RoadsIndex);
+
+	// Re-added at our Z order, it lands after us and before the next slot up, the game's icons.
+	Overlay.RemoveSlot(Roads);
+	Overlay.AddSlot(ZOrder).HAlign(HAlign).VAlign(VAlign).Padding(RoadsPadding)[Roads];
+	UE_LOG(LogFactoryAtlas, Display, TEXT("Moved Road Maker's map layer from slot %d to above Atlas (Z order %d)"), RoadsIndex, ZOrder);
+	return true;
 }
 
 void UAtlasMapLayer::UpdateHover(UAtlasSubsystem& Atlas, const FGeometry& Geometry, float PixelsPerMetre)
@@ -164,26 +255,14 @@ int32 UAtlasMapLayer::NativePaint(const FPaintArgs& Args, const FGeometry& Allot
 	// The realistic imagery covers the game's map image, which sits just beneath this layer and shows through
 	// until the first tiles are ready. The game's own map icons stay on top of both.
 	int32 Layer = SuperLayer;
-	bool bRealistic = false;
 	if (Atlas->GetSettings().bRealisticTerrain)
 	{
 		const int32 Drawn = Realistic::Paint(Origin, Scale, MyCullingRect, OutDrawElements, Layer + 1);
 		if (Drawn != INDEX_NONE)
 		{
 			Layer = Drawn;
-			bRealistic = true;
 		}
 	}
-	// Credited on top of everything, as the permission to use the imagery asks.
-	const auto Finish = [&](int32 Last)
-	{
-		if (bRealistic)
-		{
-			Realistic::PaintCredit(MyCullingRect, AllottedGeometry.Scale, OutDrawElements, Last + 1);
-			return Last + 2;
-		}
-		return Last;
-	};
 
 	// The configure panel follows the selected building as the map pans and zooms.
 	if (Atlas->HasSelection())
@@ -200,8 +279,8 @@ int32 UAtlasMapLayer::NativePaint(const FPaintArgs& Args, const FGeometry& Allot
 
 	if (!FAtlasMapPainter::HasAnythingToDraw(*Atlas))
 	{
-		return Finish(Layer);
+		return Layer;
 	}
 	Self->UpdateHover(*Atlas, AllottedGeometry, PixelsPerMetre);
-	return Finish(Self->Painter.Paint(*Atlas, EView::Game, Origin, Scale, MyCullingRect, OutDrawElements, Layer, Atlas->GetHoverView() == EView::Game, TEXT("Paint")));
+	return Self->Painter.Paint(*Atlas, EView::Game, Origin, Scale, MyCullingRect, OutDrawElements, Layer, Atlas->GetHoverView() == EView::Game, TEXT("Paint"));
 }

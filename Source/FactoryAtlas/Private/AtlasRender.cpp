@@ -499,46 +499,7 @@ void UAtlasSubsystem::StartRenderExport()
 		return;
 	}
 	J.Capture = CaptureActor;
-	Capture->bCaptureEveryFrame = false;
-	Capture->bCaptureOnMovement = false;
-	Capture->bAlwaysPersistRenderingState = false;
-	Capture->bExcludeFromSceneTextureExtents = true; // A one-off, so the main view's buffers don't grow to match
-	Capture->TextureTarget = Target;
-	Capture->CaptureSource = SCS_SceneColorHDR;
-	Capture->PrimitiveRenderMode = ESceneCapturePrimitiveRenderMode::PRM_UseShowOnlyList;
-	Capture->ProjectionType = ECameraProjectionMode::Orthographic;
-	Capture->bAutoCalculateOrthoPlanes = false;
-	Capture->bUpdateOrthoPlanes = false;
-	Capture->bUseCustomProjectionMatrix = true;
-	Capture->LODDistanceFactor = 0.5f; // Finer meshes than a view from this height would pick
-
-	// Nothing that differs from tile to tile or hides the buildings: no fog, sky, eye adaptation or effects.
-	TArray<FEngineShowFlagsSetting> Flags;
-	for (const TCHAR* Name : { TEXT("Fog"), TEXT("Atmosphere"), TEXT("Cloud"), TEXT("VolumetricFog"), TEXT("Particles"),
-		TEXT("EyeAdaptation"), TEXT("MotionBlur"), TEXT("TemporalAA"), TEXT("AntiAliasing"), TEXT("Bloom"),
-		TEXT("LensFlares"), TEXT("DepthOfField"), TEXT("ScreenSpaceReflections") })
-	{
-		FEngineShowFlagsSetting Flag;
-		Flag.ShowFlagName = Name;
-		Flag.Enabled = false;
-		Flags.Add(Flag);
-	}
-	Capture->SetShowFlagSettings(Flags);
-
-	// A fixed exposure, so the colour is the same in every tile, and no Lumen, which needs a history a one-off
-	// capture doesn't have.
-	FPostProcessSettings& Post = Capture->PostProcessSettings;
-	Post.bOverride_AutoExposureMethod = true;
-	Post.AutoExposureMethod = AEM_Manual;
-	Post.bOverride_AutoExposureBias = true;
-	Post.AutoExposureBias = 0.f;
-	Post.bOverride_AutoExposureApplyPhysicalCameraExposure = true;
-	Post.AutoExposureApplyPhysicalCameraExposure = 0;
-	Post.bOverride_DynamicGlobalIlluminationMethod = true;
-	Post.DynamicGlobalIlluminationMethod = EDynamicGlobalIlluminationMethod::None;
-	Post.bOverride_ReflectionMethod = true;
-	Post.ReflectionMethod = EReflectionMethod::None;
-	Capture->PostProcessBlendWeight = 1.f;
+	ConfigureTopDownCapture(*Capture, Target);
 
 	TSharedPtr<FExportState> State = MakeShared<FExportState>();
 	State->Stage.store(1);
@@ -564,6 +525,50 @@ void UAtlasSubsystem::StartRenderExport()
 	{
 		return TickRenderExport(DeltaSeconds);
 	}));
+}
+
+void Atlas::ConfigureTopDownCapture(USceneCaptureComponent2D& Capture, UTextureRenderTarget2D* Target)
+{
+	Capture.bCaptureEveryFrame = false;
+	Capture.bCaptureOnMovement = false;
+	Capture.bAlwaysPersistRenderingState = false;
+	Capture.bExcludeFromSceneTextureExtents = true; // A one-off, so the main view's buffers don't grow to match
+	Capture.TextureTarget = Target;
+	Capture.CaptureSource = SCS_SceneColorHDR;
+	Capture.PrimitiveRenderMode = ESceneCapturePrimitiveRenderMode::PRM_UseShowOnlyList;
+	Capture.ProjectionType = ECameraProjectionMode::Orthographic;
+	Capture.bAutoCalculateOrthoPlanes = false;
+	Capture.bUpdateOrthoPlanes = false;
+	Capture.bUseCustomProjectionMatrix = true;
+	Capture.LODDistanceFactor = 0.5f; // Finer meshes than a view from this height would pick
+
+	// Nothing that differs from tile to tile or hides the buildings: no fog, sky, eye adaptation or effects.
+	TArray<FEngineShowFlagsSetting> Flags;
+	for (const TCHAR* Name : { TEXT("Fog"), TEXT("Atmosphere"), TEXT("Cloud"), TEXT("VolumetricFog"), TEXT("Particles"),
+		TEXT("EyeAdaptation"), TEXT("MotionBlur"), TEXT("TemporalAA"), TEXT("AntiAliasing"), TEXT("Bloom"),
+		TEXT("LensFlares"), TEXT("DepthOfField"), TEXT("ScreenSpaceReflections") })
+	{
+		FEngineShowFlagsSetting Flag;
+		Flag.ShowFlagName = Name;
+		Flag.Enabled = false;
+		Flags.Add(Flag);
+	}
+	Capture.SetShowFlagSettings(Flags);
+
+	// A fixed exposure, so the colour is the same in every tile, and no Lumen, which needs a history a one-off
+	// capture doesn't have.
+	FPostProcessSettings& Post = Capture.PostProcessSettings;
+	Post.bOverride_AutoExposureMethod = true;
+	Post.AutoExposureMethod = AEM_Manual;
+	Post.bOverride_AutoExposureBias = true;
+	Post.AutoExposureBias = 0.f;
+	Post.bOverride_AutoExposureApplyPhysicalCameraExposure = true;
+	Post.AutoExposureApplyPhysicalCameraExposure = 0;
+	Post.bOverride_DynamicGlobalIlluminationMethod = true;
+	Post.DynamicGlobalIlluminationMethod = EDynamicGlobalIlluminationMethod::None;
+	Post.bOverride_ReflectionMethod = true;
+	Post.ReflectionMethod = EReflectionMethod::None;
+	Capture.PostProcessBlendWeight = 1.f;
 }
 
 bool UAtlasSubsystem::TickRenderExport(float DeltaSeconds)
