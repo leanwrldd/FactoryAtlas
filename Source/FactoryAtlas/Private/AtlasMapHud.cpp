@@ -731,9 +731,9 @@ public:
 				]
 				+ SHorizontalBox::Slot().AutoWidth().Padding(FMargin(2.f, 0.f))
 				[
-					// Only where wires can be built from the map: single player and the host.
+					// Only where wires can be built from the map: single player, the host, or a client whose host runs Atlas.
 					SAssignNew(WireTile, SBox)
-					.Visibility_Lambda([this]() { const UAtlasSubsystem* Atlas = Sub(); return Atlas && Atlas->CanBuildBelts() ? EVisibility::Visible : EVisibility::Collapsed; })
+					.Visibility_Lambda([this]() { const UAtlasSubsystem* Atlas = Sub(); return Atlas && Atlas->CanDismantleOrWire() ? EVisibility::Visible : EVisibility::Collapsed; })
 					[
 						// Connect mode is part of wiring (a right drag in wire mode), so the tile stays lit and turns both off.
 						MakeModeTile(TEXT("Wire"), TEXT("Alt + W"),
@@ -754,7 +754,7 @@ public:
 				+ SHorizontalBox::Slot().AutoWidth().Padding(FMargin(2.f, 0.f))
 				[
 					SAssignNew(DismantleTile, SBox)
-					.Visibility_Lambda([this]() { const UAtlasSubsystem* Atlas = Sub(); return Atlas && Atlas->CanBuildBelts() ? EVisibility::Visible : EVisibility::Collapsed; })
+					.Visibility_Lambda([this]() { const UAtlasSubsystem* Atlas = Sub(); return Atlas && Atlas->CanDismantleOrWire() ? EVisibility::Visible : EVisibility::Collapsed; })
 					[
 						MakeModeTile(TEXT("Dismantle"), TEXT("Alt + F"),
 							[this]() { const UAtlasSubsystem* Atlas = Sub(); return Atlas && Atlas->IsDismantling(View); },
@@ -2005,9 +2005,9 @@ public:
 			|| (SelectionPanel.IsValid() && Atlas->HasSelection() && SelectionPanel->GetTickSpaceGeometry().IsUnderLocation(Cursor))
 			|| (MeasurePanel.IsValid() && HasMeasurePanel() && MeasurePanel->GetTickSpaceGeometry().IsUnderLocation(Cursor))
 			|| (MeasureTile.IsValid() && MeasureTile->GetTickSpaceGeometry().IsUnderLocation(Cursor))
-			|| (WireTile.IsValid() && Atlas->CanBuildBelts() && WireTile->GetTickSpaceGeometry().IsUnderLocation(Cursor))
+			|| (WireTile.IsValid() && Atlas->CanDismantleOrWire() && WireTile->GetTickSpaceGeometry().IsUnderLocation(Cursor))
 			|| (PlaceTile.IsValid() && Atlas->CanBuildBelts() && PlaceTile->GetTickSpaceGeometry().IsUnderLocation(Cursor))
-			|| (DismantleTile.IsValid() && Atlas->CanBuildBelts() && DismantleTile->GetTickSpaceGeometry().IsUnderLocation(Cursor))
+			|| (DismantleTile.IsValid() && Atlas->CanDismantleOrWire() && DismantleTile->GetTickSpaceGeometry().IsUnderLocation(Cursor))
 			|| (RecipeTile.IsValid() && Atlas->CanBuildBelts() && RecipeTile->GetTickSpaceGeometry().IsUnderLocation(Cursor))
 			|| (RecipePanel.IsValid() && HasRecipePanel() && RecipePanel->GetTickSpaceGeometry().IsUnderLocation(Cursor))
 			|| (PlacePicker.IsValid() && bPlacePicker && Atlas->IsPlacing(View) && PlacePicker->GetTickSpaceGeometry().IsUnderLocation(Cursor));
@@ -4234,6 +4234,29 @@ private:
 				+ SHorizontalBox::Slot().FillWidth(1.f).Padding(FMargin(3.f, 0.f, 3.f, 0.f))[MakeZoomButton(TEXT("4x"), 4)]
 				+ SHorizontalBox::Slot().FillWidth(1.f).Padding(FMargin(3.f, 0.f, 0.f, 0.f))[MakeZoomButton(TEXT("8x"), 8)]
 			]
+			+ SVerticalBox::Slot().AutoHeight().Padding(FMargin(0.f, 10.f, 0.f, 3.f))[Heading(TEXT("Minimap"))]
+			+ SVerticalBox::Slot().AutoHeight()[MakeMinimapRow(&FSettings::MinimapSize, { TEXT("Small"), TEXT("Medium"), TEXT("Large") })]
+			+ SVerticalBox::Slot().AutoHeight().Padding(FMargin(0.f, 6.f, 0.f, 0.f))
+			[
+				MakeMinimapRow(&FSettings::MinimapZoom, { TEXT("Near"), TEXT("Middle"), TEXT("Far") })
+			]
+			+ SVerticalBox::Slot().AutoHeight().Padding(FMargin(0.f, 6.f, 0.f, 0.f))
+			[
+				MakeMinimapRow(&FSettings::MinimapCorner, { TEXT("Top left"), TEXT("Top right") })
+			]
+			+ SVerticalBox::Slot().AutoHeight().Padding(FMargin(0.f, 6.f, 0.f, 0.f))
+			[
+				MakeMinimapRow(&FSettings::MinimapCorner, { TEXT("Bottom left"), TEXT("Bottom right") }, 2)
+			]
+			+ SVerticalBox::Slot().AutoHeight().Padding(FMargin(0.f, 4.f, 0.f, 0.f))
+			[
+				MakeSettingRow(TEXT("Hide floors above me"), &FSettings::bMinimapCutAbove)
+			]
+			+ SVerticalBox::Slot().AutoHeight().Padding(FMargin(0.f, 4.f, 0.f, 0.f))
+			[
+				SNew(STextBlock).Font(Style.FontSmall).ColorAndOpacity(FSlateColor(TextDim)).AutoWrapText(true)
+				.Text(FText::FromString(TEXT("Turned on and off under Mods > Atlas.")))
+			]
 			+ SVerticalBox::Slot().AutoHeight().Padding(FMargin(0.f, 10.f, 0.f, 3.f))[Heading(TEXT("Map image"))]
 			+ SVerticalBox::Slot().AutoHeight()
 			[
@@ -4312,6 +4335,38 @@ private:
 					}
 				}
 			});
+	}
+
+	/** One choice of a minimap setting: size, zoom or corner. */
+	TSharedRef<SWidget> MakeMinimapButton(const TCHAR* Label, int32 FSettings::* Field, int32 Value)
+	{
+		return MakeTextButton(FText::FromString(Label),
+			[Field, Value]() { return Sub() && Sub()->GetSettings().*Field == Value; },
+			[Field, Value]()
+			{
+				if (UAtlasSubsystem* Atlas = Sub())
+				{
+					Atlas->EditSettings().*Field = Value;
+					Atlas->SaveSettings();
+				}
+			});
+	}
+
+	/** A row of choices for Field, the first of them meaning FirstValue and each next one the value after. */
+	TSharedRef<SWidget> MakeMinimapRow(int32 FSettings::* Field, std::initializer_list<const TCHAR*> Labels, int32 FirstValue = 0)
+	{
+		TSharedRef<SHorizontalBox> Row = SNew(SHorizontalBox);
+		const int32 Count = int32(Labels.size());
+		int32 Index = 0;
+		for (const TCHAR* Label : Labels)
+		{
+			Row->AddSlot().FillWidth(1.f).Padding(FMargin(Index == 0 ? 0.f : 3.f, 0.f, Index == Count - 1 ? 0.f : 3.f, 0.f))
+			[
+				MakeMinimapButton(Label, Field, FirstValue + Index)
+			];
+			Index++;
+		}
+		return Row;
 	}
 
 	TSharedRef<SWidget> MakeZoomButton(const TCHAR* Label, int32 Factor)

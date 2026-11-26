@@ -1,5 +1,41 @@
 # Changelog
 
+## 0.8.0
+
+**Everyone needs Atlas in multiplayer**
+- The host or dedicated server and every player now need Atlas installed, on the same version.
+
+**Multiplayer clients** (new, not yet tested in a live multiplayer game or on a dedicated server)
+- Players who join can dismantle from the map and run power lines from it. The host checks each request, uses that
+  player's inventory and the Dimensional Depot, and answers on their screen.
+- Power lines from a client go building to building. Place poles with the build gun.
+- Placing, belts and pipes, upgrades and recipe changes are still single player and host only.
+
+**Minimap**
+- A minimap in a corner of the screen while playing: the Atlas map around you, north up, with the terrain,
+  buildings, collectibles, resources and radioactivity as the map shows them, your position and where you face,
+  and a scale bar.
+- Small, medium or large; near, middle or far; in any corner. These are on the Settings tab of the map's Atlas
+  panel. Turn it off under Mods > Atlas > Minimap.
+- It hides while the map, a menu or the inventory is open, and while the HUD is hidden. It takes no clicks.
+- It leaves out what is above you, so inside a factory it shows your floor and the ones below, not the roof.
+  Turn this off with Hide floors above me, under the minimap settings.
+- It follows the map's layers and colors, and the map's height filter when floors above are not hidden.
+  Hover labels, recipe icons, status lights, ports and the tools stay on the map.
+- Built to stay cheap: it draws only the part of the map around you, and a building placed while it is up
+  re-sends only its own patch of the map. Poles, lights, signs and other buildings under 3 m are left out at the
+  far zoom.
+
+**Tools**
+- Dragging belts, placing and wiring far from where you stand load the ground under the cursor, instead of finding
+  nothing to build on.
+- The map tools work while you are in a vehicle.
+- When a tool can't be used, the message says why.
+
+**First map load**
+- The world is read a few milliseconds a frame instead of all at once, so the map or minimap coming up the first
+  time no longer stalls the game on a big save.
+
 ## 0.7.0
 
 **Machine outlines**

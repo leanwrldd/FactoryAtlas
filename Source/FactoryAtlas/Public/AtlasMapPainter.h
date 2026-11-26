@@ -34,6 +34,22 @@ public:
 	/** Drops every GPU buffer and brush; the next Paint uploads from scratch. */
 	void Reset();
 
+	/**
+	 * For the minimap: draw only the map itself, the buildings, radiation and markers. No tools, selection, hover,
+	 * ports, recipe icons or status lights, which belong to a map you can point at, and no paint timing log.
+	 * Buildings are kept per grid cell instead of in whole-map slabs (see FChunk), and only cells in view are drawn.
+	 */
+	void SetMinimal(bool bInMinimal) { bMinimal = bInMinimal; }
+
+	/**
+	 * Minimal mode only: draw nothing whose height (a building's middle) is above Metres, and show everything below
+	 * it, in place of the map's height filter. TNumericLimits<float>::Max() goes back to following the filter.
+	 */
+	void SetMaxHeight(float Metres) { MaxHeightMetres = Metres; }
+
+	/** Building quads the last Paint drew. */
+	int64 GetLastDrawnInstances() const { return LastDrawnInstances; }
+
 private:
 	struct FCellBuffer
 	{
@@ -60,10 +76,37 @@ private:
 		int32 NumInstances = 0;
 	};
 
+	/**
+	 * Minimal mode's buildings: one buffer per grid cell, holding the cell's records lowest first. Each run is one
+	 * slab's part of that buffer, its large buildings first and then its small ones. Drawn slab by slab across the
+	 * cells in view, so a higher building still lands on a lower one across a cell boundary, and a building change
+	 * re-sends one cell, not a slab of the whole map. Small ones (Atlas::SmallHalfX) are left out when zoomed out.
+	 */
+	struct FChunkRun
+	{
+		int32 Slab = 0;
+		int32 First = 0;
+		int32 Large = 0;
+		int32 Small = 0;
+	};
+	struct FChunk
+	{
+		TSharedPtr<ISlateUpdatableInstanceBuffer> Buffer;
+		uint32 Version = 0;
+		bool bLoaded = false;
+		TArray<FChunkRun> Runs;
+	};
+	/** The grid cells that may have something inside CullingRect, longest shapes' overhang included. */
+	static FIntRect CellsInView(FVector2f Origin, FVector2f Scale, const FSlateRect& CullingRect);
+	/** Brings the chunks of Cells up to date with Source, within Budget. Cells out of view wait until they come in. */
+	void UploadChunks(const Atlas::FGrid& Source, const FIntRect& Cells, int64& Budget);
+	int64 DrawChunks(FSlateWindowElementList& OutDrawElements, int32 Layer, const TArray<FSlateVertex>& Vertices, const FIntRect& Cells, bool bSmall,
+		int32 MinSlab, int32 MaxSlab) const;
+
 	bool EnsureMaterial(UAtlasSubsystem& Atlas);
 	void UpdateParameters(UAtlasSubsystem& Atlas);
 	void SetScalar(const TCHAR* Name, float Value);
-	void Upload(UAtlasSubsystem& Atlas);
+	void Upload(UAtlasSubsystem& Atlas, const FIntRect& ViewCells);
 	/** Brings Out up to date with Source's cells, uploading only those whose version changed, within Budget. */
 	static void UploadGrid(const Atlas::FGrid& Source, TArray<FCellBuffer>& Out, int64& Budget);
 	/** Brings the building slabs up to date with Source, rebuilding only slabs that a changed cell touched, within Budget. */
@@ -88,6 +131,9 @@ private:
 		FVector2f Origin, FVector2f Scale) const;
 
 	TArray<FSlab> Slabs;
+	TArray<FChunk> Chunks;
+	int64 LastDrawnInstances = 0;
+	float MaxHeightMetres = TNumericLimits<float>::Max();
 	/** Per grid cell: the version last read, and which slabs its records were in then. */
 	TArray<uint32> CellVersions;
 	TArray<FSlabMask> CellSlabs;
@@ -126,6 +172,7 @@ private:
 	TSharedPtr<FSlateBrush> StatusBrush;
 	FSlateResourceHandle StatusHandle;
 	bool bMaterialFailed = false;
+	bool bMinimal = false;
 	float AppliedLow = -1e30f;
 	float AppliedHigh = -1e30f;
 	int32 AppliedPaint = -1;

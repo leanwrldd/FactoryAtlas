@@ -9,6 +9,7 @@
 
 #include "AtlasSubsystem.h"
 #include "AtlasBuildShared.h"
+#include "AtlasRemoteCall.h"
 
 #include "AtlasTypes.h"
 #include "AbstractInstanceManager.h"
@@ -24,6 +25,7 @@
 #include "FGBuildGunModeDescriptor.h"
 #include "FGCentralStorageSubsystem.h"
 #include "FGCharacterPlayer.h"
+#include "FGPlayerController.h"
 #include "FGConstructDisqualifier.h"
 #include "Buildables/FGBuildablePipeHyper.h"
 #include "Buildables/FGBuildablePipeline.h"
@@ -445,13 +447,59 @@ AFGCharacterPlayer* UAtlasSubsystem::BeltPlayer() const
 {
 	UWorld* World = GetWorld();
 	APlayerController* Controller = World ? World->GetFirstPlayerController() : nullptr;
-	return Controller ? Cast<AFGCharacterPlayer>(Controller->GetPawn()) : nullptr;
+	if (!Controller)
+	{
+		return nullptr;
+	}
+	if (AFGCharacterPlayer* OnFoot = Cast<AFGCharacterPlayer>(Controller->GetPawn()))
+	{
+		return OnFoot;
+	}
+	// In a vehicle the controller possesses the vehicle, not the character.
+	const AFGPlayerController* FGController = Cast<AFGPlayerController>(Controller);
+	return FGController ? Cast<AFGCharacterPlayer>(FGController->GetControlledCharacter()) : nullptr;
 }
 
 bool UAtlasSubsystem::CanBuildBelts() const
 {
 	const AFGCharacterPlayer* Player = BeltPlayer();
 	return bLayerEnabled && Player && Player->HasAuthority() && Player->GetBuildGun();
+}
+
+UAtlasRemoteCallObject* UAtlasSubsystem::HostCalls() const
+{
+	UWorld* World = GetWorld();
+	if (!World || World->GetNetMode() != NM_Client)
+	{
+		return nullptr;
+	}
+	AFGPlayerController* Controller = Cast<AFGPlayerController>(World->GetFirstPlayerController());
+	return Controller ? Controller->GetRemoteCallObjectOfClass<UAtlasRemoteCallObject>() : nullptr;
+}
+
+bool UAtlasSubsystem::CanAskHost() const
+{
+	const AFGCharacterPlayer* Player = BeltPlayer();
+	return bLayerEnabled && Player && !Player->HasAuthority() && Player->GetBuildGun() && HostCalls();
+}
+
+void UAtlasSubsystem::OnHostResult(const FString& Text, bool bError)
+{
+	ShowToast(FText::FromString(Text), bError);
+	PlayClipboardSound(bError ? EClipboardSound::Error : EClipboardSound::Paste);
+	bPortsDirty = true;
+}
+
+void UAtlasSubsystem::ShowCantBuild(const TCHAR* NotHostText)
+{
+	const AFGCharacterPlayer* Player = BeltPlayer();
+	const TCHAR* Why = !bLayerEnabled ? TEXT("Turn the Atlas layer on to build from the map.")
+		: !Player ? TEXT("No player character to build with right now.")
+		: !Player->HasAuthority() ? NotHostText
+		: !Player->GetBuildGun() ? TEXT("The build gun isn't available right now.")
+		: NotHostText;
+	ShowToast(FText::FromString(Why), true);
+	PlayClipboardSound(EClipboardSound::Error);
 }
 
 void UAtlasSubsystem::SetMapCursor(EView View, FVector2f Uv, float PixelsPerMetre)
@@ -1194,12 +1242,34 @@ bool UAtlasSubsystem::PayBuildCost(const TArray<FItemAmount>& Cost)
 {
 	AFGCharacterPlayer* Player = BeltPlayer();
 	UFGInventoryComponent* Inventory = Player && Player->GetBuildGun() ? Player->GetBuildGun()->GetInventory() : nullptr;
+	return !Inventory || AtlasHost::Pay(GetWorld(), Inventory, Cost);
+}
+
+bool AtlasHost::CanPay(UWorld* World, const UFGInventoryComponent* Inventory, const TArray<FItemAmount>& Cost)
+{
+	if (!Inventory || Inventory->GetNoBuildCost())
+	{
+		return true;
+	}
+	const AFGCentralStorageSubsystem* Depot = AFGCentralStorageSubsystem::Get(World);
+	for (const FItemAmount& Item : Cost)
+	{
+		if (Inventory->GetNumItems(Item.ItemClass) + (Depot ? Depot->GetNumItemsFromCentralStorage(Item.ItemClass) : 0) < Item.Amount)
+		{
+			return false;
+		}
+	}
+	return true;
+}
+
+bool AtlasHost::Pay(UWorld* World, UFGInventoryComponent* Inventory, const TArray<FItemAmount>& Cost)
+{
 	if (!Inventory || Inventory->GetNoBuildCost())
 	{
 		return true;
 	}
 	bool bPaid = true;
-	AFGCentralStorageSubsystem* Depot = AFGCentralStorageSubsystem::Get(GetWorld());
+	AFGCentralStorageSubsystem* Depot = AFGCentralStorageSubsystem::Get(World);
 	for (const FItemAmount& Item : Cost)
 	{
 		const int32 FromInventory = FMath::Min(Item.Amount, Inventory->GetNumItems(Item.ItemClass));

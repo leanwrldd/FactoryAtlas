@@ -114,6 +114,11 @@ UAtlasModConfig::UAtlasModConfig(const FObjectInitializer& ObjectInitializer)
 	AddBool(Map, TEXT("HideSpoilers"), TEXT("Hide collectibles, resources and hazards"),
 		TEXT("Spoiler-free map: no collectibles, resource nodes, wells, spore flowers, gas pillars or radioactivity."), Defaults.bHideSpoilers);
 
+	UCP_Section* Minimap = AddSection(Root, TEXT("Minimap"), TEXT("Minimap"));
+	AddBool(Minimap, TEXT("Enabled"), TEXT("Show minimap"),
+		TEXT("A small Atlas map in a corner of the screen while playing, centred on you. Its size, zoom and corner are on the Settings tab of the map's Atlas panel."),
+		Defaults.bMinimap);
+
 	UCP_Section* Ports = AddSection(Root, TEXT("Ports"), TEXT("Ports"));
 	AddBool(Ports, TEXT("Belt"), TEXT("Belt ports"),
 		TEXT("Shows free conveyor ports on machines, belts and lifts. Hidden ports can't be dragged from."), Defaults.bBeltPorts);
@@ -162,6 +167,9 @@ bool UAtlasModConfig::Read(const UObject* WorldContext, Atlas::FSettings& Settin
 	ReadBool(Map, TEXT("RecipeIcons"), Settings.bRecipeIcons);
 	ReadBool(Map, TEXT("StatusLights"), Settings.bStatusLights);
 	ReadBool(Map, TEXT("HideSpoilers"), Settings.bHideSpoilers);
+
+	const UConfigPropertySection* Minimap = Cast<UConfigPropertySection>(Root->SectionProperties.FindRef(TEXT("Minimap")));
+	ReadBool(Minimap, TEXT("Enabled"), Settings.bMinimap);
 
 	const UConfigPropertySection* Ports = Cast<UConfigPropertySection>(Root->SectionProperties.FindRef(TEXT("Ports")));
 	ReadBool(Ports, TEXT("Belt"), Settings.bBeltPorts);

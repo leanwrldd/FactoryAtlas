@@ -1,11 +1,12 @@
 // Dismantling from the map: in dismantle mode, click buildings or drag a box over them to pick them, then Enter
 // dismantles what is picked. Everything goes through the game's own dismantle, so a building that refuses (a
 // disqualifier, or one that can't be dismantled at all) stays, and the refund is the build gun's: into the inventory,
-// with anything that doesn't fit left in a crate by the player. Single player and host only, like building.
+// with anything that doesn't fit left in a crate by the player. A multiplayer client asks the host to do it.
 // Recipe mode (Alt+R) shares the picking, machines only; the recipe change itself is in AtlasSubsystem.cpp.
 
 #include "AtlasSubsystem.h"
 
+#include "AtlasRemoteCall.h"
 #include "AtlasTypes.h"
 #include "Buildables/FGBuildable.h"
 #include "Buildables/FGBuildableManufacturer.h"
@@ -97,14 +98,13 @@ void UAtlasSubsystem::SetPicking(EView View, EPickPurpose Purpose, bool bOn)
 		RefreshDismantle();
 		return;
 	}
-	if (!CanBuildBelts())
+	if (Purpose == EPickPurpose::Recipe ? !CanBuildBelts() : !CanDismantleOrWire())
 	{
-		ShowToast(FText::FromString(Purpose == EPickPurpose::Recipe
+		ShowCantBuild(Purpose == EPickPurpose::Recipe
 			? TEXT("Recipes can only be changed from the map in single player or as the host.")
 			: Purpose == EPickPurpose::Power
 			? TEXT("Power lines can only be built from the map in single player or as the host.")
-			: TEXT("Buildings can only be dismantled from the map in single player or as the host.")), true);
-		PlayClipboardSound(EClipboardSound::Error);
+			: TEXT("Buildings can only be dismantled from the map in single player or as the host."));
 		return;
 	}
 	if (Dismantle.bMode)
@@ -569,69 +569,133 @@ void UAtlasSubsystem::DismantlePicked()
 		PlayClipboardSound(EClipboardSound::Error);
 		return;
 	}
-	AFGCharacterPlayer* Player = BeltPlayer();
-	UFGInventoryComponent* Inventory = Player && Player->GetBuildGun() ? Player->GetBuildGun()->GetInventory() : nullptr;
 	UWorld* World = GetWorld();
-	if (!CanBuildBelts() || !Inventory || !World)
+	if (!CanDismantleOrWire() || !World)
 	{
-		ShowToast(FText::FromString(TEXT("Buildings can only be dismantled from the map in single player or as the host.")), true);
-		PlayClipboardSound(EClipboardSound::Error);
+		ShowCantBuild(TEXT("Buildings can only be dismantled from the map in single player or as the host."));
 		return;
 	}
-	const bool bNoBuildCost = Inventory->GetNoBuildCost();
 
-	// The game asks some buildings whether they may go, given everything else going with them.
-	TArray<AActor*> Everything;
-	for (const FDismantleTarget& Target : Dismantle.Targets)
-	{
-		if (AFGBuildable* Building = Target.Actor.Get())
-		{
-			Everything.Add(Building);
-		}
-	}
-
-	TArray<FInventoryStack> Refunds;
-	int32 Done = 0;
-	int32 Refused = 0;
-	FText FirstReason;
-	const auto Refuse = [&Refused, &FirstReason](const FText& Reason)
-	{
-		Refused++;
-		if (FirstReason.IsEmpty())
-		{
-			FirstReason = Reason;
-		}
-	};
+	TArray<AFGBuildable*> Actors;
+	TArray<FAtlasLightweightPick> Lightweights;
 	for (const FDismantleTarget& Target : Dismantle.Targets)
 	{
 		if (Target.bLightweight)
 		{
-			if (!Target.Lightweight.IsValid())
+			if (Target.Lightweight.IsValid())
 			{
-				continue; // Already gone
+				Lightweights.Add({ Target.Class, Target.Index, Target.Lightweight.GetBuildableTransform().GetLocation() });
 			}
-			TArray<FInventoryStack> Refund;
-			LightweightRefund(World, Target.Lightweight, bNoBuildCost, Refund);
-			FLightweightBuildableInstanceRef Instance = Target.Lightweight;
-			if (Instance.Remove())
-			{
-				Refunds.Append(Refund);
-				Done++;
-			}
-			else
-			{
-				Refuse(FText::FromString(TEXT("The game wouldn't remove it.")));
-			}
-			continue;
 		}
-		AFGBuildable* Building = Target.Actor.Get();
-		if (!IsValid(Building))
+		else if (AFGBuildable* Building = Target.Actor.Get(); IsValid(Building))
+		{
+			Actors.Add(Building);
+		}
+	}
+
+	if (UAtlasRemoteCallObject* Host = HostCalls())
+	{
+		// A client asks the host, whose answer comes back as a toast.
+		Host->Server_Dismantle(Actors, Lightweights);
+		UE_LOG(LogFactoryAtlas, Display, TEXT("Dismantle: asked the host for %d"), Actors.Num() + Lightweights.Num());
+		ShowToast(FText::FromString(FString::Printf(TEXT("Asked the host to dismantle %d."), Actors.Num() + Lightweights.Num())));
+	}
+	else
+	{
+		const AtlasHost::FDismantleResult Result = AtlasHost::Dismantle(World, BeltPlayer(), Actors, Lightweights);
+		UE_LOG(LogFactoryAtlas, Display, TEXT("Dismantle: %d dismantled, %d refused%s"), Result.Done, Result.Refused, Result.bOverflow ? TEXT(", refund overflow in a crate") : TEXT(""));
+		ShowToast(FText::FromString(Result.Describe()), Result.Done == 0);
+		PlayClipboardSound(Result.Done == 0 ? EClipboardSound::Error : EClipboardSound::Paste);
+	}
+	Dismantle.Targets.Reset();
+	Dismantle.bCapped = false;
+	RefreshDismantle();
+	bPortsDirty = true;
+	ClearSelection();
+}
+
+FString AtlasHost::FDismantleResult::Describe() const
+{
+	FString Text = FString::Printf(TEXT("Dismantled %d."), Done);
+	if (Refused > 0)
+	{
+		Text += FString::Printf(TEXT(" %d stayed: %s"), Refused, *FirstReason.ToString());
+	}
+	if (bOverflow)
+	{
+		Text += TEXT(" Some of the refund didn't fit and is in a crate next to you.");
+	}
+	return Text;
+}
+
+AtlasHost::FDismantleResult AtlasHost::Dismantle(UWorld* World, AFGCharacterPlayer* Player, const TArray<AFGBuildable*>& Actors, const TArray<FAtlasLightweightPick>& Lightweights)
+{
+	FDismantleResult Result;
+	UFGInventoryComponent* Inventory = Player && Player->GetBuildGun() ? Player->GetBuildGun()->GetInventory() : nullptr;
+	if (!World || !Inventory || !Player->HasAuthority())
+	{
+		Result.FirstReason = FText::FromString(TEXT("Not allowed to dismantle here."));
+		return Result;
+	}
+	const bool bNoBuildCost = Inventory->GetNoBuildCost();
+	const auto Refuse = [&Result](const FText& Reason)
+	{
+		Result.Refused++;
+		if (Result.FirstReason.IsEmpty())
+		{
+			Result.FirstReason = Reason;
+		}
+	};
+
+	TArray<FInventoryStack> Refunds;
+	AFGLightweightBuildableSubsystem* LightweightSubsystem = Lightweights.IsEmpty() ? nullptr : AFGLightweightBuildableSubsystem::Get(World);
+	for (const FAtlasLightweightPick& Pick : Lightweights)
+	{
+		if (!LightweightSubsystem || !Pick.Class || !Pick.Class->IsChildOf<AFGBuildable>())
 		{
 			continue;
+		}
+		FLightweightBuildableInstanceRef Instance;
+		Instance.Initialize(LightweightSubsystem, Pick.Class, Pick.Index);
+		// Gone already, or the index now belongs to another instance than the one picked.
+		if (!Instance.IsValid() || FVector::DistSquared(Instance.GetBuildableTransform().GetLocation(), Pick.Location) > 100.0 * 100.0)
+		{
+			continue;
+		}
+		TArray<FInventoryStack> Refund;
+		LightweightRefund(World, Instance, bNoBuildCost, Refund);
+		if (Instance.Remove())
+		{
+			Refunds.Append(Refund);
+			Result.Done++;
+		}
+		else
+		{
+			Refuse(FText::FromString(TEXT("The game wouldn't remove it.")));
+		}
+	}
+
+	// The game asks some buildings whether they may go, given everything else going with them.
+	TArray<AActor*> Everything;
+	for (AFGBuildable* Building : Actors)
+	{
+		if (IsValid(Building) && Building->GetWorld() == World)
+		{
+			Everything.Add(Building);
+		}
+	}
+	for (AActor* Actor : Everything)
+	{
+		AFGBuildable* Building = Cast<AFGBuildable>(Actor);
+		if (!IsValid(Building))
+		{
+			continue; // Went with something dismantled before it
 		}
 		if (!IFGDismantleInterface::Execute_CanDismantle(Building))
 		{
-			Refuse(FText::Format(FText::FromString(TEXT("{0} can't be dismantled.")), Types[TypeFor(Building->GetClass())].Name));
+			const TSubclassOf<UFGItemDescriptor> Descriptor = Building->GetBuiltWithDescriptor();
+			Refuse(FText::Format(FText::FromString(TEXT("{0} can't be dismantled.")),
+				Descriptor ? UFGItemDescriptor::GetItemName(Descriptor) : FText::FromString(TEXT("That"))));
 			continue;
 		}
 		if (IFGDismantleInterface::Execute_SupportsDismantleDisqualifiers(Building))
@@ -657,7 +721,7 @@ void UAtlasSubsystem::DismantlePicked()
 		}
 		IFGDismantleInterface::Execute_GetDismantleRefund(Building, Refunds, bNoBuildCost);
 		IFGDismantleInterface::Execute_Dismantle(Building);
-		Done++;
+		Result.Done++;
 	}
 
 	// Into the inventory, as the build gun's refund goes; what doesn't fit is left in a crate by the player.
@@ -677,23 +741,7 @@ void UAtlasSubsystem::DismantlePicked()
 	if (!Leftover.IsEmpty())
 	{
 		FDismantleHelpers::DropRefundOnGroundNoActor(World, Player->GetActorLocation(), nullptr, Leftover, Player);
+		Result.bOverflow = true;
 	}
-
-	UE_LOG(LogFactoryAtlas, Display, TEXT("Dismantle: %d dismantled, %d refused%s"), Done, Refused, Leftover.IsEmpty() ? TEXT("") : TEXT(", refund overflow in a crate"));
-	FString Text = FString::Printf(TEXT("Dismantled %d."), Done);
-	if (Refused > 0)
-	{
-		Text += FString::Printf(TEXT(" %d stayed: %s"), Refused, *FirstReason.ToString());
-	}
-	if (!Leftover.IsEmpty())
-	{
-		Text += TEXT(" Some of the refund didn't fit and is in a crate next to you.");
-	}
-	ShowToast(FText::FromString(Text), Done == 0);
-	PlayClipboardSound(Done == 0 ? EClipboardSound::Error : EClipboardSound::Paste);
-	Dismantle.Targets.Reset();
-	Dismantle.bCapped = false;
-	RefreshDismantle();
-	bPortsDirty = true;
-	ClearSelection();
+	return Result;
 }

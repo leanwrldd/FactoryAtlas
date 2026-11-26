@@ -316,8 +316,7 @@ void UAtlasSubsystem::SetPlacing(EView View, bool bOn)
 	}
 	if (!CanBuildBelts())
 	{
-		ShowToast(FText::FromString(TEXT("Buildings can only be placed from the map in single player or as the host.")), true);
-		PlayClipboardSound(EClipboardSound::Error);
+		ShowCantBuild(TEXT("Buildings can only be placed from the map in single player or as the host."));
 		return;
 	}
 	if (Place.bMode)
@@ -753,6 +752,11 @@ bool UAtlasSubsystem::TickPlace()
 		AimPlaceAt(PlaceUvToWorld(PlaceAimUv, 0.0));
 		return true;
 	}
+	if (!Place.bHasGround && GFrameCounter % 10 == 0)
+	{
+		// Nothing under the cursor yet: the ground there may still be streaming in, so look again.
+		bPlaceAimDirty = true;
+	}
 	if (!Place.bHasGround || Place.bReady)
 	{
 		return true;
@@ -811,7 +815,7 @@ bool UAtlasSubsystem::AimPlaceAt(const FVector& Spot)
 		Place.bHasGhost = false;
 		Place.bReady = true;
 		Place.bValid = false;
-		Place.Reason = FText::FromString(TEXT("Nothing to build on here."));
+		Place.Reason = FText::FromString(IsCursorGroundLoading() ? TEXT("Loading the ground here, one moment.") : TEXT("Nothing to build on here."));
 		Place.CostText.Reset();
 		return false;
 	}

@@ -3,12 +3,13 @@
 // starts the next from where it ended, so a run of clicks chains buildings together.
 //
 // Everything goes through the game's own wire hologram, so the length limit, the cost, the free connection check and
-// the automatic pole are the build gun's. Single player and host only, like belts: the hologram is driven here, on
-// the machine that has authority.
+// the automatic pole are the build gun's. With authority the hologram is built here. A multiplayer client drives the
+// hologram for its checks, then asks the host to build the wire between the same two connections (AtlasRemoteCall.h).
 
 #include "AtlasSubsystem.h"
 
 #include "AtlasBuildShared.h"
+#include "AtlasRemoteCall.h"
 #include "AtlasTypes.h"
 #include "Buildables/FGBuildable.h"
 #include "Buildables/FGBuildableBlueprintDesigner.h"
@@ -218,10 +219,9 @@ void UAtlasSubsystem::SetWiring(EView View, bool bOn)
 		Wire = FWireTool();
 		return;
 	}
-	if (!CanBuildBelts())
+	if (!CanDismantleOrWire())
 	{
-		ShowToast(FText::FromString(TEXT("Power lines can only be built from the map in single player or as the host.")), true);
-		PlayClipboardSound(EClipboardSound::Error);
+		ShowCantBuild(TEXT("Power lines can only be built from the map in single player or as the host."));
 		return;
 	}
 	if (Wire.bMode)
@@ -386,7 +386,7 @@ bool UAtlasSubsystem::TickWire()
 	}
 	// The map was closed, or building from it stopped being possible. The hologram is in the world, so nothing may
 	// be left behind.
-	if (GFrameCounter - MapPaintFrame[int32(Wire.View)] > WireMapGoneFrames || !CanBuildBelts())
+	if (GFrameCounter - MapPaintFrame[int32(Wire.View)] > WireMapGoneFrames || !CanDismantleOrWire())
 	{
 		WireTicker.Reset();
 		DestroyWireHologram();
@@ -485,7 +485,7 @@ bool UAtlasSubsystem::TickWire()
 		{
 			Wire.bReady = true;
 			Wire.bValid = false;
-			Wire.Reason = FText::FromString(TEXT("Nothing to build on here."));
+			Wire.Reason = FText::FromString(IsCursorGroundLoading() ? TEXT("Loading the ground here, one moment.") : TEXT("Nothing to build on here."));
 			Wire.CostText.Reset();
 			return true;
 		}
@@ -678,6 +678,12 @@ void UAtlasSubsystem::BuildWire()
 		}
 	}
 
+	if (UAtlasRemoteCallObject* Host = HostCalls())
+	{
+		BuildWireOnHost(Host, Live);
+		return;
+	}
+
 	const bool bToGround = !Wire.bHasTarget;
 	UFGCircuitConnectionComponent* EndConnection = bToGround ? nullptr : Live->GetConnection(1);
 	// The click that ends the wire; one with an automatic pole may ask for one more.
@@ -789,6 +795,36 @@ void UAtlasSubsystem::BuildWire()
 	else
 	{
 		// Nowhere left to go on from: the wire ends here and the next click starts a new one.
+		ShowToast(FText::Format(FText::FromString(TEXT("Built {0}. That end has no free connection, so the chain stops.")), Name));
+		DropWire();
+	}
+}
+
+void UAtlasSubsystem::BuildWireOnHost(UAtlasRemoteCallObject* Host, AFGWireHologram* Live)
+{
+	// A client can't construct the hologram, so the host builds the wire straight between the two connections the
+	// hologram snapped to. The automatic pole is the hologram's, so a client wires building to building only.
+	UFGCircuitConnectionComponent* Start = Live->GetConnection(0);
+	UFGCircuitConnectionComponent* End = Wire.bHasTarget ? Live->GetConnection(1) : nullptr;
+	if (!Start || !End)
+	{
+		ShowToast(FText::FromString(TEXT("In multiplayer, power lines from the map go building to building. Place poles with the build gun.")), true);
+		PlayClipboardSound(EClipboardSound::Error);
+		return;
+	}
+	Host->Server_BuildWires({ FAtlasWirePair{ Start, End } }, true);
+	UE_LOG(LogFactoryAtlas, Display, TEXT("Wire: asked the host for %s to %s (%.0f m)"), *GetNameSafe(Wire.StartOwner.Get()), *GetNameSafe(Wire.Target.Get()), Wire.LengthMetres);
+	PlayClipboardSound(EClipboardSound::Paste);
+
+	// The host says so if it refuses. Until its wire arrives, this end still counts its slot as free.
+	const FText Name = Wire.WireName.IsEmpty() ? FText::FromString(TEXT("Power Line")) : Wire.WireName;
+	if (End->GetNumFreeConnections() > 1)
+	{
+		ShowToast(FText::Format(FText::FromString(TEXT("Built {0}.")), Name));
+		SetWireStart(End);
+	}
+	else
+	{
 		ShowToast(FText::Format(FText::FromString(TEXT("Built {0}. That end has no free connection, so the chain stops.")), Name));
 		DropWire();
 	}
@@ -1244,52 +1280,162 @@ void UAtlasSubsystem::ConnectPicked()
 		return;
 	}
 	UWorld* World = GetWorld();
-	AFGBuildableSubsystem* Buildables = AFGBuildableSubsystem::Get(World);
-	AFGCharacterPlayer* Player = BeltPlayer();
-	UFGInventoryComponent* Inventory = Player && Player->GetBuildGun() ? Player->GetBuildGun()->GetInventory() : nullptr;
-	TSubclassOf<AFGBuildableWire> WireClass;
-	const TSubclassOf<UFGRecipe> Recipe = WireRecipe(World);
-	if (!CanBuildBelts() || !Buildables || !Inventory || !WireDefaults(Recipe, WireClass) || !WireClass)
+	if (!CanDismantleOrWire() || !World)
 	{
-		ShowToast(FText::FromString(TEXT("Power lines can only be built from the map in single player or as the host.")), true);
-		PlayClipboardSound(EClipboardSound::Error);
+		ShowCantBuild(TEXT("Power lines can only be built from the map in single player or as the host."));
 		return;
 	}
-	const AFGCentralStorageSubsystem* Depot = AFGCentralStorageSubsystem::Get(World);
-	const bool bFree = Inventory->GetNoBuildCost();
-	const auto CanPay = [Inventory, Depot](const TArray<FItemAmount>& Cost)
-	{
-		for (const FItemAmount& Item : Cost)
-		{
-			if (Inventory->GetNumItems(Item.ItemClass) + (Depot ? Depot->GetNumItemsFromCentralStorage(Item.ItemClass) : 0) < Item.Amount)
-			{
-				return false;
-			}
-		}
-		return true;
-	};
-
-	int32 BuiltCount = 0;
-	int32 Skipped = 0;
-	float Metres = 0.f;
-	bool bShort = false;
+	TArray<FAtlasWirePair> Pairs;
 	for (const FPlannedWire& Planned : Plan.Wires)
 	{
-		UFGCircuitConnectionComponent* From = Planned.From.Get();
-		UFGCircuitConnectionComponent* To = Planned.To.Get();
-		if (!IsValid(From) || !IsValid(To) || From->GetNumFreeConnections() <= 0 || To->GetNumFreeConnections() <= 0)
+		Pairs.Add({ Planned.From.Get(), Planned.To.Get() });
+	}
+
+	if (UAtlasRemoteCallObject* Host = HostCalls())
+	{
+		// A client asks the host, whose answer comes back as a toast.
+		Host->Server_BuildWires(Pairs, false);
+		UE_LOG(LogFactoryAtlas, Display, TEXT("Connect: asked the host for %d power lines"), Pairs.Num());
+		ShowToast(FText::FromString(FString::Printf(TEXT("Asked the host to build %d power lines."), Pairs.Num())));
+	}
+	else
+	{
+		const AtlasHost::FWireResult Result = AtlasHost::BuildWires(World, BeltPlayer(), Pairs);
+		UE_LOG(LogFactoryAtlas, Display, TEXT("Connect: %d power lines built (%.0f m), %d skipped, %d of %d groups left%s"),
+			Result.Built, Result.Metres, Result.Skipped, Plan.GroupsAfter, Plan.GroupsBefore, Result.bShort ? TEXT(", ran out of materials") : TEXT(""));
+		FString Text = Result.Describe(Pairs.Num());
+		if (Plan.GroupsAfter > 1)
 		{
-			Skipped++;
+			Text += FString::Printf(TEXT(" %d groups were out of reach; a power pole between them helps."), Plan.GroupsAfter - 1);
+		}
+		ShowToast(FText::FromString(Text), Result.Built == 0);
+		PlayClipboardSound(Result.Built == 0 ? EClipboardSound::Error : EClipboardSound::Paste);
+	}
+
+	// The circuits catch up with the new wires on their own time, so the pick is done rather than planned again.
+	Dismantle.Targets.Reset();
+	Dismantle.bCapped = false;
+	RefreshDismantle();
+	bPortsDirty = true;
+}
+
+FString AtlasHost::FWireResult::Describe(int32 Asked) const
+{
+	if (bNoRecipe)
+	{
+		return TEXT("No power line unlocked yet.");
+	}
+	FString Text = FString::Printf(TEXT("Built %d power lines, %.0f m."), Built, Metres);
+	if (bShort)
+	{
+		Text += FString::Printf(TEXT(" Ran out of materials with %d to go."), Asked - Built - Skipped);
+	}
+	if (Skipped > 0)
+	{
+		Text += FString::Printf(TEXT(" %d couldn't be built"), Skipped);
+		Text += FirstReason.IsEmpty() ? FString(TEXT(".")) : FString(TEXT(": ")) + FirstReason.ToString() + TEXT(".");
+	}
+	return Text;
+}
+
+AtlasHost::FWireResult AtlasHost::BuildWires(UWorld* World, AFGCharacterPlayer* Player, const TArray<FAtlasWirePair>& Wires)
+{
+	using namespace AtlasConnectDetail;
+	FWireResult Result;
+	AFGBuildableSubsystem* Buildables = World ? AFGBuildableSubsystem::Get(World) : nullptr;
+	UFGInventoryComponent* Inventory = Player && Player->GetBuildGun() ? Player->GetBuildGun()->GetInventory() : nullptr;
+	if (!Buildables || !Inventory || !Player->HasAuthority())
+	{
+		Result.Skipped = Wires.Num();
+		Result.FirstReason = FText::FromString(TEXT("not allowed to build here"));
+		return Result;
+	}
+	TSubclassOf<AFGBuildableWire> WireClass;
+	const TSubclassOf<UFGRecipe> Recipe = WireRecipe(World);
+	const AFGBuildableWire* Defaults = WireDefaults(Recipe, WireClass);
+	if (!Defaults || !WireClass)
+	{
+		Result.bNoRecipe = true;
+		return Result;
+	}
+	TArray<FItemAmount> PerCost;
+	for (const FItemAmount& Item : UFGRecipe::GetIngredients(World, Recipe))
+	{
+		if (Item.ItemClass && Item.Amount > 0)
+		{
+			PerCost.Add(Item);
+		}
+	}
+	UAtlasSubsystem* Atlas = World->GetSubsystem<UAtlasSubsystem>();
+	const auto Skip = [&Result](const TCHAR* Why)
+	{
+		Result.Skipped++;
+		if (Result.FirstReason.IsEmpty())
+		{
+			Result.FirstReason = FText::FromString(Why);
+		}
+	};
+
+	for (const FAtlasWirePair& Pair : Wires)
+	{
+		UFGCircuitConnectionComponent* From = Pair.From;
+		UFGCircuitConnectionComponent* To = Pair.To;
+		// Checked again here: a client's map may be behind, and its request is only a request.
+		AFGBuildable* OwnerA = IsValid(From) ? Cast<AFGBuildable>(From->GetOwner()) : nullptr;
+		AFGBuildable* OwnerB = IsValid(To) ? Cast<AFGBuildable>(To->GetOwner()) : nullptr;
+		if (!IsValid(OwnerA) || !IsValid(OwnerB) || OwnerA == OwnerB || OwnerA->GetWorld() != World || OwnerB->GetWorld() != World
+			|| From->IsHidden() || To->IsHidden())
+		{
+			Skip(TEXT("that building is gone"));
 			continue;
 		}
-		if (!bFree && !CanPay(Planned.Cost))
+		if (OwnerA->GetBlueprintDesigner() != OwnerB->GetBlueprintDesigner())
 		{
-			bShort = true;
+			Skip(TEXT("a power line can't cross a blueprint designer's edge"));
+			continue;
+		}
+		if (From->GetNumFreeConnections() <= 0 || To->GetNumFreeConnections() <= 0)
+		{
+			Skip(TEXT("no free power connection"));
+			continue;
+		}
+		if (!CanWireTogether(From, To))
+		{
+			Skip(TEXT("a power tower's top only links to other towers"));
+			continue;
+		}
+		TArray<AFGBuildableWire*> Existing;
+		From->GetWires(Existing);
+		const bool bAlready = Existing.ContainsByPredicate([To](const AFGBuildableWire* Wire)
+		{
+			return Wire && (Wire->GetConnection(0) == To || Wire->GetConnection(1) == To);
+		});
+		if (bAlready)
+		{
+			Skip(TEXT("already wired together"));
+			continue;
+		}
+		const bool bTower = ConnectionType(From) == EPowerConnectionType::PCT_PowerTower || ConnectionType(To) == EPowerConnectionType::PCT_PowerTower;
+		const double Length = FVector::Dist(From->GetComponentLocation(), To->GetComponentLocation());
+		if (Length > (bTower ? Defaults->mMaxPowerTowerLength : Defaults->mMaxLength))
+		{
+			Skip(TEXT("too far apart for a power line"));
+			continue;
+		}
+		const int32 Multiplier = AFGBuildable::GetCostMultiplierForLength(float(Length), Defaults->mLengthPerCost);
+		TArray<FItemAmount> Cost;
+		for (const FItemAmount& Item : PerCost)
+		{
+			Cost.Add(FItemAmount(Item.ItemClass, Item.Amount * Multiplier));
+		}
+		if (!CanPay(World, Inventory, Cost))
+		{
+			Result.bShort = true;
 			break;
 		}
+
 		// Spawned, then connected: the order the game's own directly spawned wires use.
-		AFGBuildable* Owner = Cast<AFGBuildable>(From->GetOwner());
-		AFGBuildableBlueprintDesigner* Designer = Owner ? Owner->GetBlueprintDesigner() : nullptr;
+		AFGBuildableBlueprintDesigner* Designer = OwnerA->GetBlueprintDesigner();
 		const FTransform Transform(FRotator::ZeroRotator, (From->GetComponentLocation() + To->GetComponentLocation()) * 0.5);
 		AFGBuildable* Spawned = Buildables->BeginSpawnBuildable(WireClass, Transform);
 		AFGBuildableWire* Built = Cast<AFGBuildableWire>(Spawned);
@@ -1299,7 +1445,7 @@ void UAtlasSubsystem::ConnectPicked()
 			{
 				Spawned->Destroy();
 			}
-			Skipped++;
+			Skip(TEXT("the game wouldn't spawn it"));
 			continue;
 		}
 		Built->SetBuiltWithRecipe(Recipe); // So it refunds like a hand-built wire
@@ -1315,14 +1461,16 @@ void UAtlasSubsystem::ConnectPicked()
 		if (!Built->Connect(From, To))
 		{
 			Built->Destroy();
-			Skipped++;
+			Skip(TEXT("the game wouldn't connect it"));
 			continue;
 		}
-		OnBuildableAdded(Built); // The game told the map before the wire had ends, so it was skipped then
-
-		if (!PayBuildCost(Planned.Cost))
+		if (Atlas)
 		{
-			UE_LOG(LogFactoryAtlas, Warning, TEXT("Connect: built %s but couldn't take its whole cost"), *Built->GetName());
+			Atlas->NoteBuilt(Built); // The game told the map before the wire had ends, so it was skipped then
+		}
+		if (!Pay(World, Inventory, Cost))
+		{
+			UE_LOG(LogFactoryAtlas, Warning, TEXT("Wires: built %s but couldn't take its whole cost"), *Built->GetName());
 		}
 		for (UFGCircuitConnectionComponent* End : { From, To })
 		{
@@ -1331,31 +1479,9 @@ void UAtlasSubsystem::ConnectPicked()
 				Pole->MarkConnectionsDirty();
 			}
 		}
-		BuiltCount++;
-		Metres += Planned.Metres;
+		Result.Built++;
+		Result.Metres += float(Length / 100.0);
+		Result.Wires.Add(Built);
 	}
-
-	UE_LOG(LogFactoryAtlas, Display, TEXT("Connect: %d power lines built (%.0f m), %d skipped, %d of %d groups left%s"),
-		BuiltCount, Metres, Skipped, Plan.GroupsAfter, Plan.GroupsBefore, bShort ? TEXT(", ran out of materials") : TEXT(""));
-	FString Text = FString::Printf(TEXT("Built %d power lines, %.0f m."), BuiltCount, Metres);
-	if (bShort)
-	{
-		Text += FString::Printf(TEXT(" Ran out of materials with %d to go."), Plan.Wires.Num() - BuiltCount - Skipped);
-	}
-	if (Skipped > 0)
-	{
-		Text += FString::Printf(TEXT(" %d couldn't be built."), Skipped);
-	}
-	if (Plan.GroupsAfter > 1)
-	{
-		Text += FString::Printf(TEXT(" %d groups were out of reach; a power pole between them helps."), Plan.GroupsAfter - 1);
-	}
-	ShowToast(FText::FromString(Text), BuiltCount == 0);
-	PlayClipboardSound(BuiltCount == 0 ? EClipboardSound::Error : EClipboardSound::Paste);
-
-	// The circuits catch up with the new wires on their own time, so the pick is done rather than planned again.
-	Dismantle.Targets.Reset();
-	Dismantle.bCapped = false;
-	RefreshDismantle();
-	bPortsDirty = true;
+	return Result;
 }

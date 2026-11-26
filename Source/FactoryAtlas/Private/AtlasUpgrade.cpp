@@ -440,8 +440,7 @@ void UAtlasSubsystem::StartUpgrade(int32 Tier)
 	}
 	if (!CanBuildBelts())
 	{
-		ShowToast(FText::FromString(TEXT("Belts can only be upgraded from the map in single player or as the host.")), true);
-		PlayClipboardSound(EClipboardSound::Error);
+		ShowCantBuild(TEXT("Belts can only be upgraded from the map in single player or as the host."));
 		return;
 	}
 	// The world may have moved on since the panel traced it.

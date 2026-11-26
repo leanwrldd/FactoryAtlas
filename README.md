@@ -17,6 +17,7 @@ For Satisfactory 1.2 with [SML](https://ficsit.app/mod/SML) 3.12. Mod reference:
 - Collectibles, resource nodes, wells, spore flowers, gas pillars and radioactivity, or a spoiler-free map without them
 - Status lights when zoomed in: green producing, purple overclocked, yellow standby, red error
 - Up to 8x zoom, fullscreen, a second window for another monitor, and PNG export up to 32K, flat or rendered
+- A minimap in a corner of the screen while you play, north up and centred on you, in three sizes and zooms
 
 **Working from the map**
 - Hover a building for its name, height and coordinates
@@ -33,13 +34,16 @@ inventory and then the Dimensional Depot. Settings are on the right of the map s
 
 ## Performance
 
-Atlas draws nothing until the map is open. Each building is a 16-byte record drawn by the GPU in a
+With the minimap off, Atlas draws nothing until the map is open. The minimap uses the same drawing as the map.
+Each building is a 16-byte record drawn by the GPU in a
 few instanced draw calls, with no render target, so panning, zooming and filtering redraw nothing.
 A million extra buildings cost about 0.3 ms of CPU per frame in testing.
 
 ## Limitations
 
-- Building from the map, and configuring machines, work in single player and for the host only.
+- Building from the map, and configuring machines, work in single player and for the host only. Multiplayer clients
+  can dismantle and run power lines between buildings. These client tools are untested in a live multiplayer game.
+- In multiplayer, the host or server and every player need Atlas.
 - Multiplayer clients only see the buildings the game has sent them.
 - Spore flowers and gas pillars appear once their part of the world has been loaded.
 

@@ -8,6 +8,7 @@
 #include "Subsystems/WorldSubsystem.h"
 #include "Containers/Ticker.h"
 #include "Tasks/Task.h"
+#include "WorldPartition/WorldPartitionStreamingSource.h"
 #include "AtlasSubsystem.generated.h"
 
 class AFGBuildable;
@@ -246,6 +247,13 @@ namespace Atlas
 		int32 BeltTierFromTop = 0; // Belts built from the map: 0 is the highest unlocked Mk, 1 the one below, and so on
 		int32 PipeTierFromTop = 0; // The same for pipes
 		bool bAllowClipping = true; // Build from the map through other buildings, ignoring only clearance overlaps
+		// The minimap in a corner of the screen while playing (AtlasMinimap.cpp). Shown from Mods > Atlas; its size,
+		// zoom and corner are on the map's Settings tab.
+		bool bMinimap = true;
+		int32 MinimapSize = 1;   // 0 small, 1 medium, 2 large
+		int32 MinimapZoom = 1;   // 0 near, 1 middle, 2 far
+		int32 MinimapCorner = 1; // 0 top left, 1 top right, 2 bottom left, 3 bottom right
+		bool bMinimapCutAbove = true; // Leave out what is above the player, such as the floors overhead
 	};
 
 	/** A production building and the icon of what it makes, drawn on top of it when the map is zoomed in. */
@@ -575,7 +583,7 @@ namespace Atlas
  * game thread only reads it when IsBusy() is false.
  */
 UCLASS()
-class FACTORYATLAS_API UAtlasSubsystem : public UWorldSubsystem
+class FACTORYATLAS_API UAtlasSubsystem : public UWorldSubsystem, public IWorldPartitionStreamingSourceProvider
 {
 	GENERATED_BODY()
 public:
@@ -585,6 +593,14 @@ public:
 	virtual bool DoesSupportWorldType(const EWorldType::Type WorldType) const override;
 	virtual void Initialize(FSubsystemCollectionBase& Collection) override;
 	virtual void Deinitialize() override;
+	virtual void OnWorldBeginPlay(UWorld& InWorld) override;
+
+	// IWorldPartitionStreamingSourceProvider: while a build tool is out, the ground under the map cursor is streamed
+	// in, so building far from the player has something to trace against (AtlasSubsystem.cpp).
+	virtual bool GetStreamingSources(TArray<FWorldPartitionStreamingSource>& OutSources) const override;
+	virtual const UObject* GetStreamingSourceOwner() const override { return this; }
+	/** Whether the world is still streaming in the ground a build tool asked for. */
+	bool IsCursorGroundLoading() const;
 
 	// Data
 	void OnMapOpened();
@@ -596,8 +612,10 @@ public:
 	 */
 	void OnGameMapShown();
 	void OnGameMapHidden();
+	bool IsGameMapShown() const { return bGameMapShown; }
 	void EnsureScanned();
-	void Pump();
+	/** Applies queued building changes. The minimap leaves status lights out, since it never draws them. */
+	void Pump(bool bStatusLights = true);
 	bool IsScanned() const { return bScanned; }
 	bool IsBusy() const { return bJobActive; }
 	const Atlas::FGrid* GetGrid() const { return bJobActive ? nullptr : Grid.Get(); }
@@ -809,6 +827,16 @@ public:
 	/** The port under the cursor in this view, or INDEX_NONE. During a drag, only ports the belt could end on. */
 	int32 GetPortUnderCursor(Atlas::EView View);
 	bool CanBuildBelts() const;
+	/** A multiplayer client whose host runs Atlas: dismantles and power lines are asked of the host (AtlasRemoteCall.h). */
+	bool CanAskHost() const;
+	/** Dismantling and power lines: done here with authority, or asked of the host on a client. */
+	bool CanDismantleOrWire() const { return CanBuildBelts() || CanAskHost(); }
+	/** The host's answer to a request from this client. */
+	void OnHostResult(const FString& Text, bool bError);
+	/** A building made outside the game's own build flow, which the game told the map about too early. */
+	void NoteBuilt(AFGBuildable* Buildable) { OnBuildableAdded(Buildable); }
+	/** Toasts why the map can't build right now; NotHostText is the message for a multiplayer client. */
+	void ShowCantBuild(const TCHAR* NotHostText);
 	/** A press on the map: true when it landed on a port, which then owns the press until release. */
 	bool PressBeltPort(Atlas::EView View, const FVector2f& ScreenPosition);
 	/** The pointer moved with the button held; past a few pixels the press becomes a drag. */
@@ -980,7 +1008,15 @@ private:
 	void QueueActor(AFGBuildable* Buildable, bool bAdded);
 	/** The machine's recipe, read through reflection: the inlined getter uses the header's offset, which a game patch can move. */
 	static UClass* CurrentRecipeOf(const AFGBuildableManufacturer* Machine);
+	/** Scans the whole world in one go. Rescans use it; the first scan is spread over frames instead. */
 	void Scan();
+	/**
+	 * The scan in pieces: StartScan takes a list of every building, StepScan works through it for at most Budget
+	 * seconds (all of it when negative) and finishes the scan when it gets to the end. Returns true once finished.
+	 */
+	void StartScan();
+	bool StepScan(double BudgetSeconds);
+	void FinishScan();
 	void LaunchJob(TSharedPtr<Atlas::FGrid> Replacement);
 	void FinishJob();
 	void RebuildPalette();
@@ -1001,6 +1037,29 @@ private:
 	bool bWantsRescan = false;
 	double LastScanSeconds = 0.0;
 	int32 BuiltStress = 0;
+
+	/** A scan in progress. The first scan runs a few milliseconds a frame, so the map coming up never stalls the game. */
+	struct FScanState
+	{
+		bool bActive = false;
+		// A building came or went while the first scan was running. The list it works from may then be out of
+		// date, so the world is scanned again in one go once this one is done.
+		bool bDisturbed = false;
+		double StartSeconds = 0.0;
+		double WorkSeconds = 0.0;
+		int32 Steps = 0;
+		TSharedPtr<Atlas::FGrid> Fresh;
+		TArray<TWeakObjectPtr<AFGBuildable>> Actors;
+		int32 NextActor = 0;
+		// Lightweight classes and how many instances each had when the scan started; later ones count as changes.
+		TArray<TPair<TWeakObjectPtr<UClass>, int32>> Classes;
+		int32 NextClass = 0;
+		int32 NextInstance = 0;
+		int64 ActorCount = 0;
+		int64 InstanceCount = 0;
+	};
+	FScanState ScanState;
+	static constexpr double ScanStepSeconds = 0.003;
 
 	TArray<Atlas::FType> Types;
 	TMap<UClass*, int32> TypeIndex;
@@ -1159,6 +1218,8 @@ private:
 	void ReadBeltPreview();
 	void BuildBelt();
 	class AFGCharacterPlayer* BeltPlayer() const;
+	/** This client's line to the host, or null with authority or when the host has no Atlas. */
+	class UAtlasRemoteCallObject* HostCalls() const;
 	/** Takes a build's cost as the build gun does: inventory first, then the Dimensional Depot. False if short. */
 	bool PayBuildCost(const TArray<struct FItemAmount>& Cost);
 	uint64 MapPaintFrame[int32(Atlas::EView::Count)] = {};
@@ -1181,6 +1242,8 @@ private:
 	void ResolveWireTarget();
 	void ValidateWire();
 	void BuildWire();
+	/** BuildWire on a client: the host builds it between the two connections the hologram snapped to. */
+	void BuildWireOnHost(class UAtlasRemoteCallObject* Host, class AFGWireHologram* Live);
 	void SetWireStart(UFGCircuitConnectionComponent* Connection);
 	/** The building whose record is under the cursor, for buildings that are actors (not foundations or walls). */
 	AFGBuildable* FindHoveredActor();

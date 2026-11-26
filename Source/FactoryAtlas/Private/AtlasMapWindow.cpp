@@ -414,6 +414,11 @@ namespace Atlas::MapWindow
 		TerrainResource = Resource;
 		UE_LOG(LogFactoryAtlas, Display, TEXT("Map window terrain: %s (%s)"), *Resource->GetName(), *Resource->GetClass()->GetName());
 	}
+
+	const FSlateBrush* GetTerrainBrush()
+	{
+		return TerrainResource.IsValid() ? &TerrainBrush : nullptr;
+	}
 }
 
 namespace AtlasWindowDetail

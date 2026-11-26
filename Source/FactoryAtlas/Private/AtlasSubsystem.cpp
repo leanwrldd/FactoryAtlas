@@ -1,5 +1,6 @@
 #include "AtlasSubsystem.h"
 #include "AtlasMapWindow.h"
+#include "AtlasMinimap.h"
 #include "AtlasModConfig.h"
 #include "AtlasPng.h"
 #include "AtlasRealistic.h"
@@ -75,6 +76,7 @@
 #include "Engine/Level.h"
 #include "WheeledVehicles/FGVehiclePathNode.h"
 #include "WheeledVehicles/FGVehiclePathSegment.h"
+#include "WorldPartition/WorldPartitionSubsystem.h"
 
 using namespace Atlas;
 
@@ -616,6 +618,7 @@ bool UAtlasSubsystem::DoesSupportWorldType(const EWorldType::Type WorldType) con
 void UAtlasSubsystem::Initialize(FSubsystemCollectionBase& Collection)
 {
 	Super::Initialize(Collection);
+	Collection.InitializeDependency<UWorldPartitionSubsystem>();
 	Active = this;
 	Grid = MakeShared<FGrid>();
 	PaintColors.Add(FColor::Transparent); // Index 0 means unpainted
@@ -626,10 +629,60 @@ void UAtlasSubsystem::Initialize(FSubsystemCollectionBase& Collection)
 		ActorDestroyedHandle = World->AddOnActorDestroyedHandler(FOnActorDestroyed::FDelegate::CreateUObject(this, &UAtlasSubsystem::OnActorDestroyed));
 	}
 	StartBuildGunMemory();
+	if (UWorldPartitionSubsystem* Streaming = UWorld::GetSubsystem<UWorldPartitionSubsystem>(GetWorld()))
+	{
+		Streaming->RegisterStreamingSourceProvider(this);
+	}
+}
+
+void UAtlasSubsystem::OnWorldBeginPlay(UWorld& InWorld)
+{
+	Super::OnWorldBeginPlay(InWorld);
+	Atlas::Minimap::Attach(InWorld);
+}
+
+bool UAtlasSubsystem::GetStreamingSources(TArray<FWorldPartitionStreamingSource>& OutSources) const
+{
+	// Only while a tool that traces the ground is out, and only the views it is working in.
+	const bool bViews[3] = { Place.bMode, Wire.bMode, BeltDrag.bActive };
+	const Atlas::EView Views[3] = { Place.View, Wire.View, BeltDrag.View };
+	bool bAny = false;
+	for (int32 i = 0; i < 3; i++)
+	{
+		const int32 View = int32(Views[i]);
+		if (!bViews[i] || GFrameCounter - MapPaintFrame[View] > 30)
+		{
+			continue;
+		}
+		const FVector2f Uv = MapCursorUv[View];
+		const FVector At(Atlas::MapWestCm + double(Uv.X) * Atlas::MapWidthCm, Atlas::MapNorthCm + double(Uv.Y) * Atlas::MapHeightCm,
+			(double(FilterLow) + double(FilterHigh)) * 50.0);
+		// Activated, not just loaded: only cells added to the world have collision. A small radius loads the
+		// cells around the cursor and no more.
+		FWorldPartitionStreamingSource Source(FName(*FString::Printf(TEXT("AtlasCursor%d"), i)), At, FRotator::ZeroRotator,
+			EStreamingSourceTargetState::Activated, false, EStreamingSourcePriority::High, false);
+		FStreamingSourceShape Shape;
+		Shape.bUseGridLoadingRange = false;
+		Shape.Radius = 5000.f;
+		Source.Shapes.Add(Shape);
+		OutSources.Add(MoveTemp(Source));
+		bAny = true;
+	}
+	return bAny;
+}
+
+bool UAtlasSubsystem::IsCursorGroundLoading() const
+{
+	const UWorldPartitionSubsystem* Streaming = UWorld::GetSubsystem<UWorldPartitionSubsystem>(GetWorld());
+	return Streaming && !Streaming->IsStreamingCompleted(this);
 }
 
 void UAtlasSubsystem::Deinitialize()
 {
+	if (UWorldPartitionSubsystem* Streaming = UWorld::GetSubsystem<UWorldPartitionSubsystem>(GetWorld()))
+	{
+		Streaming->UnregisterStreamingSourceProvider(this);
+	}
 	if (bJobActive)
 	{
 		Job.Wait();
@@ -655,6 +708,7 @@ void UAtlasSubsystem::Deinitialize()
 	{
 		// Its GPU buffers hold this world's buildings.
 		Atlas::MapWindow::Close();
+		Atlas::Minimap::Detach();
 		Atlas::Realistic::Release();
 		Active = nullptr;
 	}
@@ -1531,8 +1585,7 @@ void UAtlasSubsystem::SetPickedRecipe(UClass* MachineClass, UClass* Recipe)
 	}
 	if (!CanBuildBelts())
 	{
-		ShowToast(FText::FromString(TEXT("Recipes can only be changed from the map in single player or as the host.")), true);
-		PlayClipboardSound(EClipboardSound::Error);
+		ShowCantBuild(TEXT("Recipes can only be changed from the map in single player or as the host."));
 		return;
 	}
 	int32 Changed = 0;
@@ -2044,14 +2097,34 @@ void UAtlasSubsystem::OnMapClosed(EView View)
 
 void UAtlasSubsystem::EnsureScanned()
 {
+	if (ScanState.bActive)
+	{
+		StepScan(ScanStepSeconds);
+		return;
+	}
 	const int32 Stress = FMath::Max(0, CVarStress.GetValueOnGameThread());
 	if ((!bScanned || bWantsRescan || Stress != BuiltStress) && !bJobActive)
 	{
-		Scan();
+		if (bScanned)
+		{
+			Scan();
+		}
+		else
+		{
+			// Nothing is on the map yet, so it can fill in over a few frames instead of stalling one.
+			StartScan();
+			StepScan(ScanStepSeconds);
+		}
 	}
 }
 
 void UAtlasSubsystem::Scan()
+{
+	StartScan();
+	StepScan(-1.0);
+}
+
+void UAtlasSubsystem::StartScan()
 {
 	bPortsDirty = true;
 	AFGBuildableSubsystem* Buildables = AFGBuildableSubsystem::Get(GetWorld());
@@ -2061,7 +2134,9 @@ void UAtlasSubsystem::Scan()
 		return;
 	}
 
-	const double Start = FPlatformTime::Seconds();
+	ScanState = FScanState();
+	ScanState.bActive = true;
+	ScanState.StartSeconds = FPlatformTime::Seconds();
 	bWantsRescan = false;
 	PendingOps.Reset();
 	for (FType& Type : Types)
@@ -2069,53 +2144,127 @@ void UAtlasSubsystem::Scan()
 		Type.Count = 0;
 	}
 
-	TSharedPtr<FGrid> Fresh = MakeShared<FGrid>();
+	ScanState.Fresh = MakeShared<FGrid>();
 	for (int32 i = 0; i < GridCells; i++)
 	{
-		Fresh->Versions[i] = Grid->Versions[i] + 1;
+		ScanState.Fresh->Versions[i] = Grid->Versions[i] + 1;
 	}
-	auto Sink = [&Fresh](const FVector4f& Record) { Fresh->Cells[CellOf(Record)].Add(Record); };
+
+	// The lists the scan works through. Buildings built or taken down after this are not in them; QueueActor
+	// and HandleLightweight notice those during a first scan and have the world scanned again at the end.
+	const TArray<AFGBuildable*>& All = Buildables->GetAllBuildablesRef();
+	ScanState.Actors.Reserve(All.Num());
+	for (AFGBuildable* Buildable : All)
+	{
+		ScanState.Actors.Add(Buildable);
+	}
+	for (const auto& Pair : Lightweights->GetAllLightweightBuildableInstances())
+	{
+		if (UClass* Class = Pair.Key.Get())
+		{
+			ScanState.Classes.Add({ Class, Pair.Value.Num() });
+		}
+	}
 
 	Manufacturers.Reset();
 	bRecipeIconsDirty = true;
-	int64 Actors = 0;
-	for (AFGBuildable* Buildable : Buildables->GetAllBuildablesRef())
+	// Bound from the start, so a building that comes or goes while a first scan runs is noticed.
+	BindBuildableDelegates(true);
+}
+
+bool UAtlasSubsystem::StepScan(double BudgetSeconds)
+{
+	if (!ScanState.bActive)
 	{
-		if (!IsMappedActor(Buildable))
-		{
-			continue;
-		}
-		const int32 TypeId = TypeFor(Buildable->GetClass());
-		FType& Type = Types[TypeId];
-		EmitActor(Buildable, Type, TypeId, PaintFor(Buildable->GetCustomizationData_Native()), Sink);
-		Type.Count++;
-		Actors++;
-		if (AFGBuildableManufacturer* Manufacturer = Cast<AFGBuildableManufacturer>(Buildable))
-		{
-			Manufacturers.Add(Manufacturer);
-		}
+		return true;
+	}
+	AFGLightweightBuildableSubsystem* Lightweights = AFGLightweightBuildableSubsystem::Get(GetWorld());
+	if (!Lightweights)
+	{
+		ScanState = FScanState();
+		return true;
 	}
 
-	int64 Instances = 0;
-	for (const auto& Pair : Lightweights->GetAllLightweightBuildableInstances())
+	const double StepStart = FPlatformTime::Seconds();
+	const double Deadline = BudgetSeconds < 0.0 ? DBL_MAX : StepStart + BudgetSeconds;
+	FGrid& Fresh = *ScanState.Fresh;
+	auto Sink = [&Fresh](const FVector4f& Record) { Fresh.Cells[CellOf(Record)].Add(Record); };
+	// The clock is read every so many buildings, not for each one.
+	constexpr int32 CheckEvery = 256;
+	bool bOutOfTime = false;
+
+	while (ScanState.NextActor < ScanState.Actors.Num() && !bOutOfTime)
 	{
-		UClass* Class = Pair.Key.Get();
-		if (!Class)
+		const int32 End = FMath::Min(ScanState.NextActor + CheckEvery, ScanState.Actors.Num());
+		for (; ScanState.NextActor < End; ScanState.NextActor++)
 		{
+			AFGBuildable* Buildable = ScanState.Actors[ScanState.NextActor].Get();
+			if (!IsValid(Buildable) || !IsMappedActor(Buildable))
+			{
+				continue;
+			}
+			const int32 TypeId = TypeFor(Buildable->GetClass());
+			FType& Type = Types[TypeId];
+			EmitActor(Buildable, Type, TypeId, PaintFor(Buildable->GetCustomizationData_Native()), Sink);
+			Type.Count++;
+			ScanState.ActorCount++;
+			if (AFGBuildableManufacturer* Manufacturer = Cast<AFGBuildableManufacturer>(Buildable))
+			{
+				Manufacturers.Add(Manufacturer);
+			}
+		}
+		bOutOfTime = FPlatformTime::Seconds() > Deadline;
+	}
+
+	const auto& Instances = Lightweights->GetAllLightweightBuildableInstances();
+	while (ScanState.NextClass < ScanState.Classes.Num() && !bOutOfTime)
+	{
+		const TPair<TWeakObjectPtr<UClass>, int32>& Entry = ScanState.Classes[ScanState.NextClass];
+		UClass* Class = Entry.Key.Get();
+		const auto* List = Class ? Instances.Find(Class) : nullptr;
+		if (!List)
+		{
+			ScanState.NextClass++;
+			ScanState.NextInstance = 0;
 			continue;
 		}
 		const int32 TypeId = TypeFor(Class);
-		FType& Type = Types[TypeId];
-		for (const FRuntimeBuildableInstanceData& Data : Pair.Value)
+		// Instances added since the scan started sit past the count it took, and count as changes.
+		const int32 Count = FMath::Min(Entry.Value, List->Num());
+		const int32 End = FMath::Min(ScanState.NextInstance + CheckEvery, Count);
+		for (; ScanState.NextInstance < End; ScanState.NextInstance++)
 		{
+			const FRuntimeBuildableInstanceData& Data = (*List)[ScanState.NextInstance];
 			if (Data.IsValidOnLoad())
 			{
+				FType& Type = Types[TypeId];
 				EmitLightweight(Data, Type, TypeId, PaintFor(Data.CustomizationData), Sink);
 				Type.Count++;
-				Instances++;
+				ScanState.InstanceCount++;
 			}
 		}
+		if (ScanState.NextInstance >= Count)
+		{
+			ScanState.NextClass++;
+			ScanState.NextInstance = 0;
+		}
+		bOutOfTime = FPlatformTime::Seconds() > Deadline;
 	}
+
+	ScanState.WorkSeconds += FPlatformTime::Seconds() - StepStart;
+	ScanState.Steps++;
+	if (ScanState.NextActor < ScanState.Actors.Num() || ScanState.NextClass < ScanState.Classes.Num())
+	{
+		return false;
+	}
+	FinishScan();
+	return true;
+}
+
+void UAtlasSubsystem::FinishScan()
+{
+	TSharedPtr<FGrid> Fresh = MoveTemp(ScanState.Fresh);
+	auto Sink = [&Fresh](const FVector4f& Record) { Fresh->Cells[CellOf(Record)].Add(Record); };
 
 	const int32 Stress = FMath::Max(0, CVarStress.GetValueOnGameThread());
 	BuiltStress = Stress;
@@ -2134,14 +2283,18 @@ void UAtlasSubsystem::Scan()
 		}
 	}
 
-	BindBuildableDelegates(true);
-
 	bStatusDirty = true; // The lights follow the same buildings
 	bScanned = true;
 	bMenuDirty = true;
 	LastScanSeconds = FPlatformTime::Seconds();
-	UE_LOG(LogFactoryAtlas, Display, TEXT("Scanned %lld actors and %lld lightweight buildings (%d types, %d paints, %d stress) in %.2f ms"),
-		Actors, Instances, Types.Num(), PaintColors.Num() - 1, Stress, (LastScanSeconds - Start) * 1000.0);
+	UE_LOG(LogFactoryAtlas, Display, TEXT("Scanned %lld actors and %lld lightweight buildings (%d types, %d paints, %d stress): %.2f ms of work over %d frames, %.0f ms in all%s"),
+		ScanState.ActorCount, ScanState.InstanceCount, Types.Num(), PaintColors.Num() - 1, Stress, ScanState.WorkSeconds * 1000.0, ScanState.Steps,
+		(LastScanSeconds - ScanState.StartSeconds) * 1000.0, ScanState.bDisturbed ? TEXT("; buildings changed meanwhile, scanning again") : TEXT(""));
+	if (ScanState.bDisturbed)
+	{
+		bWantsRescan = true;
+	}
+	ScanState = FScanState();
 
 	LaunchJob(Fresh);
 }
@@ -2182,7 +2335,7 @@ void UAtlasSubsystem::FinishJob()
 	}
 }
 
-void UAtlasSubsystem::Pump()
+void UAtlasSubsystem::Pump(bool bStatusLights)
 {
 	// The mod settings menu raises no event we can bind to natively, so pick up its changes about once a second.
 	if (FPlatformTime::Seconds() - LastConfigSyncSeconds > 1.0)
@@ -2198,7 +2351,10 @@ void UAtlasSubsystem::Pump()
 	{
 		LaunchJob(nullptr);
 	}
-	UpdateStatusLights();
+	if (bStatusLights)
+	{
+		UpdateStatusLights();
+	}
 }
 
 bool UAtlasSubsystem::RecordOf(AFGBuildable* Buildable, FVector4f& Out)
@@ -2242,6 +2398,7 @@ void UAtlasSubsystem::QueueActor(AFGBuildable* Buildable, bool bAdded)
 {
 	if (!bScanned || !IsMappedActor(Buildable))
 	{
+		ScanState.bDisturbed |= ScanState.bActive && !bScanned && Buildable;
 		return;
 	}
 
@@ -2307,6 +2464,7 @@ void UAtlasSubsystem::HandleLightweight(UClass* Class, const FRuntimeBuildableIn
 {
 	if (!bScanned || !Class)
 	{
+		ScanState.bDisturbed |= ScanState.bActive && !bScanned;
 		return;
 	}
 
@@ -2842,6 +3000,10 @@ void UAtlasSubsystem::SaveSettings() const
 	Lines.Add(FString::Printf(TEXT("realistic=%d"), Settings.bRealisticTerrain ? 1 : 0));
 	Lines.Add(FString::Printf(TEXT("beltTier=%d"), Settings.BeltTierFromTop));
 	Lines.Add(FString::Printf(TEXT("pipeTier=%d"), Settings.PipeTierFromTop));
+	Lines.Add(FString::Printf(TEXT("minimapSize=%d"), Settings.MinimapSize));
+	Lines.Add(FString::Printf(TEXT("minimapZoom=%d"), Settings.MinimapZoom));
+	Lines.Add(FString::Printf(TEXT("minimapCorner=%d"), Settings.MinimapCorner));
+	Lines.Add(FString::Printf(TEXT("minimapCut=%d"), Settings.bMinimapCutAbove ? 1 : 0));
 	Lines.Add(FString::Printf(TEXT("collectibles=%u"), CollectibleMask));
 	Lines.Add(FString::Printf(TEXT("features=%u"), FeatureMask));
 	for (const FString& Path : HiddenResourcePaths)
@@ -2908,6 +3070,10 @@ void UAtlasSubsystem::LoadSettings()
 		else if (Key == TEXT("realistic")) { Settings.bRealisticTerrain = Value == TEXT("1"); }
 		else if (Key == TEXT("beltTier")) { Settings.BeltTierFromTop = FMath::Clamp(FCString::Atoi(*Value), 0, 16); }
 		else if (Key == TEXT("pipeTier")) { Settings.PipeTierFromTop = FMath::Clamp(FCString::Atoi(*Value), 0, 16); }
+		else if (Key == TEXT("minimapSize")) { Settings.MinimapSize = FMath::Clamp(FCString::Atoi(*Value), 0, 2); }
+		else if (Key == TEXT("minimapZoom")) { Settings.MinimapZoom = FMath::Clamp(FCString::Atoi(*Value), 0, 2); }
+		else if (Key == TEXT("minimapCorner")) { Settings.MinimapCorner = FMath::Clamp(FCString::Atoi(*Value), 0, 3); }
+		else if (Key == TEXT("minimapCut")) { Settings.bMinimapCutAbove = Value == TEXT("1"); }
 		else if (Key == TEXT("hiddenType")) { HiddenTypePaths.Add(Value); }
 		else if (Key == TEXT("typeColor") || Key == TEXT("categoryColor"))
 		{

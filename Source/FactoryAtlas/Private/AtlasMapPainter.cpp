@@ -34,6 +34,11 @@ namespace AtlasPainterDetail
 	// Status lights only show from this zoom on, the same as recipe icons: zoomed out they are just noise.
 	constexpr float StatusMinPixelsPerMetre = 1.5f;
 
+	// Minimal mode: buildings whose long side is under 3 m (half of it under 15 dm) are left out below this zoom,
+	// where they would be a pixel or so: poles, lights, signs, supports.
+	constexpr int32 SmallHalfX = 15;
+	constexpr float SmallMinPixelsPerMetre = 0.8f;
+
 	ISlateRHIRendererModule& Renderer()
 	{
 		return FModuleManager::Get().LoadModuleChecked<ISlateRHIRendererModule>(TEXT("SlateRHIRenderer"));
@@ -48,6 +53,7 @@ bool FAtlasMapPainter::HasAnythingToDraw(const UAtlasSubsystem& Atlas)
 void FAtlasMapPainter::Reset()
 {
 	Slabs.Reset();
+	Chunks.Reset();
 	CellVersions.Reset();
 	CellSlabs.Reset();
 	DirtySlabs = FSlabMask();
@@ -116,7 +122,11 @@ void FAtlasMapPainter::SetScalar(const TCHAR* Name, float Value)
 
 void FAtlasMapPainter::UpdateParameters(UAtlasSubsystem& Atlas)
 {
-	const FVector2f Filter = Atlas.GetHeightFilter();
+	FVector2f Filter = Atlas.GetHeightFilter();
+	if (bMinimal && MaxHeightMetres < HeightFilterMaxMetres)
+	{
+		Filter = FVector2f(HeightFilterMinMetres, MaxHeightMetres);
+	}
 	if (Filter.X != AppliedLow || Filter.Y != AppliedHigh)
 	{
 		AppliedLow = Filter.X;
@@ -147,14 +157,22 @@ void FAtlasMapPainter::UpdateParameters(UAtlasSubsystem& Atlas)
 	}
 }
 
-void FAtlasMapPainter::Upload(UAtlasSubsystem& Atlas)
+void FAtlasMapPainter::Upload(UAtlasSubsystem& Atlas, const FIntRect& ViewCells)
 {
 	int64 Budget = AtlasPainterDetail::UploadBudgetBytes;
 	if (const FGrid* Grid = Atlas.GetGrid())
 	{
-		UploadSlabs(*Grid, Budget);
+		if (bMinimal)
+		{
+			UploadChunks(*Grid, ViewCells, Budget);
+		}
+		else
+		{
+			UploadSlabs(*Grid, Budget);
+		}
 	}
-	if (const FGrid* Status = Atlas.GetStatusGrid())
+	const FGrid* Status = bMinimal ? nullptr : Atlas.GetStatusGrid();
+	if (Status)
 	{
 		UploadGrid(*Status, StatusCells, Budget);
 	}
@@ -192,6 +210,144 @@ void FAtlasMapPainter::UploadGrid(const FGrid& Grid, TArray<FCellBuffer>& Out, i
 		Cell.Buffer->Update(Data);
 		Budget -= int64(Source.Num()) * sizeof(FVector4f);
 	}
+}
+
+FIntRect FAtlasMapPainter::CellsInView(FVector2f Origin, FVector2f Scale, const FSlateRect& CullingRect)
+{
+	// Long shapes overhang their cell by up to half a cell, as in DrawCells.
+	const float Margin = 0.5f / GridSize;
+	const FVector2f UvMin = (FVector2f(CullingRect.Left, CullingRect.Top) - Origin) / Scale - FVector2f(Margin);
+	const FVector2f UvMax = (FVector2f(CullingRect.Right, CullingRect.Bottom) - Origin) / Scale + FVector2f(Margin);
+	const auto ToCell = [](float Uv) { return FMath::Clamp(FMath::FloorToInt32(Uv * GridSize), 0, GridSize - 1); };
+	if (UvMax.X < 0.f || UvMax.Y < 0.f || UvMin.X > 1.f || UvMin.Y > 1.f)
+	{
+		return FIntRect(0, 0, -1, -1); // Nothing of the map in view
+	}
+	// Inclusive at both ends.
+	return FIntRect(ToCell(UvMin.X), ToCell(UvMin.Y), ToCell(UvMax.X), ToCell(UvMax.Y));
+}
+
+void FAtlasMapPainter::UploadChunks(const FGrid& Grid, const FIntRect& Cells, int64& Budget)
+{
+	if (Chunks.Num() != GridCells)
+	{
+		Chunks.SetNum(GridCells);
+	}
+	for (int32 Y = Cells.Min.Y; Y <= Cells.Max.Y && Budget > 0; Y++)
+	{
+		for (int32 X = Cells.Min.X; X <= Cells.Max.X && Budget > 0; X++)
+		{
+			const int32 Index = Y * GridSize + X;
+			FChunk& Chunk = Chunks[Index];
+			if (Chunk.bLoaded && Chunk.Version == Grid.Versions[Index])
+			{
+				continue;
+			}
+			Chunk.bLoaded = true;
+			Chunk.Version = Grid.Versions[Index];
+			Chunk.Runs.Reset();
+
+			// The cell is sorted by height, so each slab is one contiguous run of it.
+			const TArray<FVector4f>& Source = Grid.Cells[Index];
+			if (Source.IsEmpty())
+			{
+				Chunk.Buffer.Reset();
+				continue;
+			}
+			FSlateInstanceBufferData Data;
+			Data.Reserve(Source.Num());
+			for (int32 Start = 0; Start < Source.Num();)
+			{
+				FChunkRun Run;
+				Run.Slab = DecodeZ(Source[Start]) / SlabSteps;
+				int32 End = Start + 1;
+				while (End < Source.Num() && DecodeZ(Source[End]) / SlabSteps == Run.Slab)
+				{
+					End++;
+				}
+				Run.First = Data.Num();
+				for (int32 i = Start; i < End; i++)
+				{
+					if (FDecoded(Source[i]).HalfX >= AtlasPainterDetail::SmallHalfX)
+					{
+						Data.Add(Source[i]);
+					}
+				}
+				Run.Large = Data.Num() - Run.First;
+				for (int32 i = Start; i < End; i++)
+				{
+					if (FDecoded(Source[i]).HalfX < AtlasPainterDetail::SmallHalfX)
+					{
+						Data.Add(Source[i]);
+					}
+				}
+				Run.Small = Data.Num() - Run.First - Run.Large;
+				Chunk.Runs.Add(Run);
+				Start = End;
+			}
+
+			if (!Chunk.Buffer)
+			{
+				Chunk.Buffer = AtlasPainterDetail::Renderer().CreateInstanceBuffer(Data.Num());
+			}
+			Budget -= int64(Data.Num()) * sizeof(FVector4f);
+			Chunk.Buffer->Update(Data);
+		}
+	}
+}
+
+int64 FAtlasMapPainter::DrawChunks(FSlateWindowElementList& OutDrawElements, int32 Layer, const TArray<FSlateVertex>& Vertices,
+	const FIntRect& Cells, bool bSmall, int32 MinSlab, int32 MaxSlab) const
+{
+	static const TArray<SlateIndex> Indices = { 0, 1, 2, 0, 2, 3 };
+	if (Chunks.Num() != GridCells)
+	{
+		return 0;
+	}
+
+	struct FDraw
+	{
+		int32 Slab;
+		const FChunk* Chunk;
+		int32 First;
+		int32 Count;
+	};
+	TArray<FDraw, TInlineAllocator<512>> Draws;
+	for (int32 Y = Cells.Min.Y; Y <= Cells.Max.Y; Y++)
+	{
+		for (int32 X = Cells.Min.X; X <= Cells.Max.X; X++)
+		{
+			const FChunk& Chunk = Chunks[Y * GridSize + X];
+			if (!Chunk.Buffer)
+			{
+				continue;
+			}
+			for (const FChunkRun& Run : Chunk.Runs)
+			{
+				// Slabs wholly outside the height range are skipped; the material cuts the ones it splits.
+				if (Run.Slab < MinSlab || Run.Slab > MaxSlab)
+				{
+					continue;
+				}
+				const int32 Count = Run.Large + (bSmall ? Run.Small : 0);
+				if (Count > 0)
+				{
+					Draws.Add({ Run.Slab, &Chunk, Run.First, Count });
+				}
+			}
+		}
+	}
+
+	// Lowest slab first across every cell in view; stable, so cells keep their order within a slab.
+	Algo::StableSortBy(Draws, &FDraw::Slab);
+	int64 Drawn = 0;
+	for (const FDraw& Draw : Draws)
+	{
+		FSlateDrawElement::MakeCustomVerts(OutDrawElements, Layer, MaterialHandle, Vertices, Indices, Draw.Chunk->Buffer.Get(),
+			uint32(Draw.First), uint32(Draw.Count));
+		Drawn += Draw.Count;
+	}
+	return Drawn;
 }
 
 void FAtlasMapPainter::UploadSlabs(const FGrid& Grid, int64& Budget)
@@ -620,7 +776,8 @@ int32 FAtlasMapPainter::Paint(UAtlasSubsystem& Atlas, EView View, FVector2f Orig
 	const float PixelsPerMetre = FMath::Abs(Scale.X) / MapWidthMetres;
 	Atlas.FlushPalette();
 	UpdateParameters(Atlas);
-	Upload(Atlas);
+	const FIntRect ViewCells = bMinimal ? CellsInView(Origin, Scale, CullingRect) : FIntRect();
+	Upload(Atlas, ViewCells);
 
 	// The map-to-window transform rides on the four corner vertices, so panning touches no GPU data.
 	static const TArray<SlateIndex> Indices = { 0, 1, 2, 0, 2, 3 };
@@ -644,7 +801,12 @@ int32 FAtlasMapPainter::Paint(UAtlasSubsystem& Atlas, EView View, FVector2f Orig
 
 	const int32 DrawLayer = LayerId + 1;
 	int64 DrawnInstances = 0;
-	if (bBuildings)
+	if (bBuildings && bMinimal)
+	{
+		DrawnInstances = DrawChunks(OutDrawElements, DrawLayer, Vertices, ViewCells, PixelsPerMetre >= AtlasPainterDetail::SmallMinPixelsPerMetre,
+			MetresToZ(AppliedLow) / SlabSteps, MetresToZ(AppliedHigh) / SlabSteps);
+	}
+	else if (bBuildings)
 	{
 		// Lowest slab first. No culling: a slab spans the map, and off-screen quads cost the GPU next to nothing.
 		for (const FSlab& Slab : Slabs)
@@ -670,12 +832,12 @@ int32 FAtlasMapPainter::Paint(UAtlasSubsystem& Atlas, EView View, FVector2f Orig
 		}
 	}
 
-	if (bBuildings && Atlas.GetSettings().bRecipeIcons && PixelsPerMetre >= AtlasPainterDetail::IconMinPixelsPerMetre)
+	if (!bMinimal && bBuildings && Atlas.GetSettings().bRecipeIcons && PixelsPerMetre >= AtlasPainterDetail::IconMinPixelsPerMetre)
 	{
 		TopLayer = PaintRecipeIcons(Atlas, OutDrawElements, TopLayer + 1, Origin, Scale, PixelsPerMetre, CullingRect);
 	}
 
-	if (bBuildings && StatusHandle.IsValid() && Atlas.GetStatusGrid() && !StatusCells.IsEmpty()
+	if (!bMinimal && bBuildings && StatusHandle.IsValid() && Atlas.GetStatusGrid() && !StatusCells.IsEmpty()
 		&& PixelsPerMetre >= AtlasPainterDetail::StatusMinPixelsPerMetre)
 	{
 		TopLayer = TopLayer + 1;
@@ -692,6 +854,12 @@ int32 FAtlasMapPainter::Paint(UAtlasSubsystem& Atlas, EView View, FVector2f Orig
 			TopLayer = TopLayer + 1;
 			FSlateDrawElement::MakeCustomVerts(OutDrawElements, TopLayer, MaterialHandle, Vertices, Indices, MarkerBuffer.Get(), 0, uint32(MarkerCount));
 		}
+	}
+
+	LastDrawnInstances = DrawnInstances;
+	if (bMinimal)
+	{
+		return TopLayer; // The minimap keeps its own timings
 	}
 
 	{

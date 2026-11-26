@@ -18,4 +18,7 @@ namespace Atlas::MapWindow
 
 	/** The game's own map image, borrowed from Widget_Map the first time the in-game map opens. */
 	void SetTerrainBrush(const FSlateBrush& Brush);
+
+	/** That map image, or null until the in-game map has been opened once. The minimap draws it too. */
+	const FSlateBrush* GetTerrainBrush();
 }

@@ -3,6 +3,7 @@
 #include "AtlasMapHud.h"
 #include "AtlasMapLayer.h"
 #include "AtlasModConfig.h"
+#include "AtlasRemoteCall.h"
 #include "Engine/Engine.h"
 #include "FactoryAtlas.h"
 #include "Patching/WidgetBlueprintHookManager.h"
@@ -12,6 +13,8 @@ UFactoryAtlasGameInstanceModule::UFactoryAtlasGameInstanceModule()
 	// Without this SML never instantiates a native module, and silently so.
 	bRootModule = true;
 	ModConfigurations.Add(UAtlasModConfig::StaticClass());
+	// Lets clients ask the host to dismantle and build power lines from their map.
+	RemoteCallObjects.Add(UAtlasRemoteCallObject::StaticClass());
 }
 
 void UFactoryAtlasGameInstanceModule::DispatchLifecycleEvent(ELifecyclePhase Phase)
