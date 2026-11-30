@@ -488,6 +488,11 @@ void UAtlasSubsystem::OnHostResult(const FString& Text, bool bError)
 	ShowToast(FText::FromString(Text), bError);
 	PlayClipboardSound(bError ? EClipboardSound::Error : EClipboardSound::Paste);
 	bPortsDirty = true;
+	bRecipeIconsDirty = true; // A recipe the host changed shows once it reaches us; look again
+	if (bError)
+	{
+		AskedAdjust = FAskedAdjust(); // A clock or pause the host refused goes back to what the machine says
+	}
 }
 
 void UAtlasSubsystem::ShowCantBuild(const TCHAR* NotHostText)

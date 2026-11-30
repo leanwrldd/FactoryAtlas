@@ -469,7 +469,7 @@ void UAtlasSubsystem::StartRenderExport()
 	}
 
 	// The realistic level whose pixels are nearest the export's: 4096 and 8192 match exactly, 32768 doubles level 7.
-	if (Settings.bRealisticTerrain)
+	if (Settings.bRealisticTerrain && bStockMap)
 	{
 		const int32 Level = FMath::Clamp(FMath::RoundToInt32(FMath::Log2(double(J.Size) / 128.0)), Realistic::CoarsestLevel, Realistic::FinestLevel);
 		if (UAtlasTileSet* Set = Realistic::LoadLevelNow(Level))

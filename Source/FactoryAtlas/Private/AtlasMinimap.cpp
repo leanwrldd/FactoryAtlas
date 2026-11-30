@@ -25,9 +25,11 @@
 #include "Engine/World.h"
 #include "Fonts/FontMeasure.h"
 #include "Framework/Application/SlateApplication.h"
+#include "GameFramework/GameStateBase.h"
 #include "GameFramework/HUD.h"
 #include "GameFramework/Pawn.h"
 #include "GameFramework/PlayerController.h"
+#include "GameFramework/PlayerState.h"
 #include "Rendering/DrawElements.h"
 #include "Styling/CoreStyle.h"
 #include "Widgets/Layout/SBox.h"
@@ -62,6 +64,17 @@ namespace AtlasMinimapDetail
 	const FLinearColor FrameColor(0.02f, 0.02f, 0.025f, 0.95f);
 	const FLinearColor Orange(1.f, 0.45f, 0.08f, 1.f);
 	const FLinearColor LabelColor(0.85f, 0.87f, 0.9f, 0.95f);
+	const FLinearColor OtherPlayerColor(0.25f, 0.8f, 1.f, 1.f);
+	// An other player past the edge is pinned this far inside it, drawn smaller and fainter.
+	constexpr float OtherEdgeInset = 7.f;
+
+	/** Another player, for the overlay: where they are from the local player, in minimap units, and their name. */
+	struct FOtherPlayer
+	{
+		FVector2f Offset;
+		float FacingRadians = 0.f;
+		FString Name;
+	};
 
 	FVector2f ToUv(const FVector& Location)
 	{
@@ -220,6 +233,8 @@ namespace AtlasMinimapDetail
 			LocalPerMetre = InLocalPerMetre;
 		}
 
+		TArray<FOtherPlayer>& EditOthers() { return Others; }
+
 		virtual int32 OnPaint(const FPaintArgs& Args, const FGeometry& Geometry, const FSlateRect& MyCullingRect,
 			FSlateWindowElementList& OutDrawElements, int32 LayerId, const FWidgetStyle& InWidgetStyle, bool bParentEnabled) const override
 		{
@@ -229,6 +244,40 @@ namespace AtlasMinimapDetail
 			const FVector2f Size(Geometry.GetLocalSize());
 			const FVector2f Middle = Size * 0.5f;
 			int32 Layer = LayerId;
+
+			// Other players, under the local one. One past the edge is pinned to it, smaller, fainter and unnamed,
+			// so it still says which way they are.
+			if (Others.Num() > 0)
+			{
+				static const FSlateFontInfo NameFont = FCoreStyle::GetDefaultFontStyle("Bold", 8);
+				const TSharedRef<FSlateFontMeasure> NameMeasure = FSlateApplication::Get().GetRenderer()->GetFontMeasureService();
+				const int32 Base = Layer;
+				for (const FOtherPlayer& Other : Others)
+				{
+					const FVector2f Wanted = Middle + Other.Offset;
+					const FVector2f Pinned(FMath::Clamp(Wanted.X, OtherEdgeInset, Size.X - OtherEdgeInset),
+						FMath::Clamp(Wanted.Y, OtherEdgeInset, Size.Y - OtherEdgeInset));
+					const bool bInside = Pinned.Equals(Wanted, 0.01f);
+					const float Radius = bInside ? 4.5f : 3.5f;
+					const FLinearColor Color = bInside ? OtherPlayerColor : OtherPlayerColor.CopyWithNewOpacity(0.7f);
+					if (bInside)
+					{
+						const FVector2f Facing(FMath::Cos(Other.FacingRadians), FMath::Sin(Other.FacingRadians));
+						const TArray<FVector2f> FacingLine = { Pinned, Pinned + Facing * 12.f };
+						FSlateDrawElement::MakeLines(OutDrawElements, Base + 1, Geometry.ToPaintGeometry(), FacingLine, ESlateDrawEffect::None, Color, true, 2.f);
+					}
+					FSlateDrawElement::MakeBox(OutDrawElements, Base + 2,
+						Geometry.ToPaintGeometry(FVector2f(Radius * 2.f), FSlateLayoutTransform(Pinned - FVector2f(Radius))), &Dot, ESlateDrawEffect::None, Color);
+					if (bInside && !Other.Name.IsEmpty())
+					{
+						const FVector2f NameSize(NameMeasure->Measure(Other.Name, NameFont));
+						const float NameX = FMath::Clamp(Pinned.X - NameSize.X * 0.5f, 2.f, FMath::Max(2.f, Size.X - NameSize.X - 2.f));
+						const float NameY = Pinned.Y - Radius - NameSize.Y - 1.f >= 2.f ? Pinned.Y - Radius - NameSize.Y - 1.f : Pinned.Y + Radius + 1.f;
+						PaintText(Geometry, OutDrawElements, Base + 3, FVector2f(NameX, NameY), Other.Name, NameFont);
+					}
+				}
+				Layer = Base + 4;
+			}
 
 			// The player in the middle: a dot with a short line for where the camera faces.
 			const FVector2f Facing(FMath::Cos(FacingRadians), FMath::Sin(FacingRadians));
@@ -265,6 +314,7 @@ namespace AtlasMinimapDetail
 	private:
 		float FacingRadians = 0.f;
 		float LocalPerMetre = 1.f;
+		TArray<FOtherPlayer> Others;
 
 		static void PaintText(const FGeometry& Geometry, FSlateWindowElementList& Out, int32 LayerId, FVector2f Where, const FString& Text,
 			const FSlateFontInfo& Font)
@@ -417,6 +467,45 @@ namespace AtlasMinimapDetail
 			const FVector Location = Pawn->GetActorLocation();
 			const float MaxHeight = Settings.bMinimapCutAbove ? FMath::RoundToFloat(float(Location.Z / 100.0) + CutAboveMetres) : TNumericLimits<float>::Max();
 			Map->SetView(ToUv(Location), LocalPerMetre, MaxHeight);
+
+			GatherOthers(*Pawn, Location, LocalPerMetre);
+		}
+
+		/**
+		 * Every other player whose pawn this machine has. World X is east and Y south, the same as the minimap's
+		 * axes, so the offset is the world difference scaled. A client only has the pawns the server replicates to
+		 * it, so a player far enough away to be out of network range is not shown.
+		 */
+		void GatherOthers(const APawn& LocalPawn, const FVector& Location, float LocalPerMetre)
+		{
+			TArray<FOtherPlayer>& Others = Overlay->EditOthers();
+			Others.Reset();
+			const UWorld* World = LocalPawn.GetWorld();
+			const AGameStateBase* GameState = World ? World->GetGameState() : nullptr;
+			if (!GameState)
+			{
+				return;
+			}
+			const APlayerState* LocalState = LocalPawn.GetPlayerState();
+			for (const APlayerState* State : GameState->PlayerArray)
+			{
+				if (!State || State == LocalState || State->IsInactive())
+				{
+					continue;
+				}
+				const APawn* OtherPawn = State->GetPawn();
+				if (!OtherPawn || OtherPawn == &LocalPawn)
+				{
+					continue;
+				}
+				const FVector Delta = OtherPawn->GetActorLocation() - Location;
+				FOtherPlayer& Other = Others.AddDefaulted_GetRef();
+				Other.Offset = FVector2f(float(Delta.X), float(Delta.Y)) * (LocalPerMetre / 100.f);
+				const AController* OtherController = OtherPawn->GetController();
+				// Remote players' controllers live on the server only; their pawn's rotation is what replicates.
+				Other.FacingRadians = FMath::DegreesToRadians(OtherController ? OtherController->GetControlRotation().Yaw : OtherPawn->GetActorRotation().Yaw);
+				Other.Name = State->GetPlayerName();
+			}
 		}
 
 		void Log(double Seconds)

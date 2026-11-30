@@ -5,6 +5,7 @@
 #include "FactoryAtlas.h"
 #include "FGCharacterPlayer.h"
 #include "FGPlayerController.h"
+#include "FGRecipe.h"
 #include "Net/UnrealNetwork.h"
 
 namespace
@@ -47,6 +48,50 @@ void UAtlasRemoteCallObject::Server_BuildWires_Implementation(const TArray<FAtla
 		return; // The wire tool already said so when it asked
 	}
 	Client_Result(bChain && !Result.FirstReason.IsEmpty() ? Result.FirstReason.ToString() : Result.Describe(Wires.Num()), Result.Built == 0);
+}
+
+void UAtlasRemoteCallObject::Server_ReverseConveyors_Implementation(AFGBuildable* Seed, bool bWholeRun)
+{
+	AFGCharacterPlayer* Player = GetOwnerPlayerCharacter();
+	if (!Player)
+	{
+		Client_Result(TEXT("The host couldn't reverse that belt."), true);
+		return;
+	}
+	const AtlasHost::FReverseResult Result = AtlasHost::ReverseConveyors(GetWorld(), Player, Seed, bWholeRun);
+	UE_LOG(LogFactoryAtlas, Display, TEXT("Reverse for %s: %d belts, %d lifts%s"), *GetNameSafe(GetOwnerPlayerController()), Result.Belts, Result.Lifts,
+		Result.Refused.IsEmpty() ? TEXT("") : TEXT(", refused"));
+	Client_Result(Result.Describe(), !Result.Refused.IsEmpty() || !Result.LooseFrom.IsEmpty() || Result.Misplaced > 0);
+}
+
+void UAtlasRemoteCallObject::Server_SetRecipe_Implementation(const TArray<AFGBuildable*>& Machines, TSubclassOf<UFGRecipe> Recipe)
+{
+	AFGCharacterPlayer* Player = GetOwnerPlayerCharacter();
+	if (!Player || !Recipe || Machines.IsEmpty() || Machines.Num() > MaxPerRequest)
+	{
+		Client_Result(TEXT("The host couldn't change that recipe."), true);
+		return;
+	}
+	const AtlasHost::FRecipeResult Result = AtlasHost::SetRecipes(Player, Machines, Recipe.Get());
+	UE_LOG(LogFactoryAtlas, Display, TEXT("Recipe for %s: %d set to %s, %d already ran it, %d refused"), *GetNameSafe(GetOwnerPlayerController()),
+		Result.Changed, *Recipe->GetName(), Result.Already, Result.Failed);
+	Client_Result(Result.Describe(Recipe.Get()), Result.Changed == 0 && Result.Already == 0);
+}
+
+void UAtlasRemoteCallObject::Server_SetClock_Implementation(AFGBuildable* Machine, float Potential)
+{
+	if (!GetOwnerPlayerCharacter() || !FMath::IsFinite(Potential) || !AtlasHost::SetMachineClock(Machine, Potential))
+	{
+		Client_Result(TEXT("The host couldn't change that clock speed."), true);
+	}
+}
+
+void UAtlasRemoteCallObject::Server_SetPaused_Implementation(AFGBuildable* Machine, bool bPaused)
+{
+	if (!GetOwnerPlayerCharacter() || !AtlasHost::SetMachinePaused(Machine, bPaused))
+	{
+		Client_Result(bPaused ? TEXT("The host couldn't pause that.") : TEXT("The host couldn't resume that."), true);
+	}
 }
 
 void UAtlasRemoteCallObject::Client_Result_Implementation(const FString& Text, bool bError)

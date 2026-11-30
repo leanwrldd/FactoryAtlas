@@ -1,5 +1,56 @@
 # Changelog
 
+## 0.9.0
+
+**Reversing belts**
+- Select a belt or lift and press Alt + V, or use Reverse on its card, to turn its flow round. Reverse the one
+  belt, or the whole run it is part of: every belt, lift, splitter and merger joined to it end to end.
+- Belts and lifts keep their tier and paint and cost nothing. Splitters become mergers and mergers become
+  splitters, for the difference in cost. What was on the belts goes to your inventory, with a crate next to you
+  for anything that doesn't fit.
+- Each end of the run joins whatever free port facing the right way sits in the same place, and is left loose
+  when there is none. The card says which.
+
+**Paint mode**
+- Press Alt + C to paint many buildings at once. Pick them as in dismantle mode, then choose a color, pattern or
+  finish for all of them, or mix a custom color and press Apply.
+- The panel lists the kinds of building in the pick. Click a kind to leave it out of the paint, and again to take
+  it back. Clicking one picked building does the same for just that building.
+- Each building is painted the way its own panel would paint it, and costs the same.
+
+**Read-only map**
+- Mods > Atlas > Read-only map: the map only shows, with no clicks, copying, building or tools. Unlike Basic map,
+  the hover label, recipe icons, status lights, collectibles and resources keep their own settings.
+
+**Multiplayer clients**
+- Players who join can now change recipes (one machine or many), set clock speed and pause machines from the map,
+  and reverse belts. The host checks each request.
+- A clock speed or pause shows straight away, instead of when the machine catches up.
+
+**Minimap**
+- Other players show on the minimap. Someone past the edge is pinned to it, smaller, so you can still see which way
+  they are.
+- Hiding the floors above you only hides what actually covers something below. A factory up on a cliff with nothing
+  under it still shows.
+
+**Power lines**
+- Wiring a box of machines lays the lines out like a manifold: a chain along each row, and the rows joined at the end
+  nearest your power poles, instead of a maze.
+- Right-dragging a box in wire mode builds its power lines as soon as you let go, then goes back to wiring. Esc
+  during the drag cancels it.
+
+**Road Maker**
+- Everything built with [Road Maker](https://ficsit.app/mod/RoadMaker) is drawn on the map again, roads included,
+  in a Road Maker category of its own. Hide that category if you'd rather see only Road Maker's own drawing.
+
+**Other maps**
+- On maps other than the stock one, Atlas lines buildings up with the game's own map. Realistic terrain is the stock
+  map's, so on other maps the ground is left plain instead.
+
+**Fixes**
+- Clock speeds are set to four decimals of a percent, as the game's own field takes them, so 33.3333% stays exact.
+- Beam connectors and supports are counted as structures.
+
 ## 0.8.0
 
 **Everyone needs Atlas in multiplayer**

@@ -52,7 +52,7 @@ float st = StatusMode > 0.5 ? 1.0 : 0.0;
 float circle = (st < 0.5 && abs(type - 1021.0) < 0.5) ? 1.0 : 0.0;
 float marker = (st < 0.5 && type > 980.5 && type < 1017.5) ? 1.0 : 0.0;
 float unit = circle > 0.5 ? 0.4 : 0.1;
-float ppm = abs(S.x) / 7500.0;
+float ppm = abs(S.x) / MapMetres;
 float2 bh = max(float2(hx, hy) * 0.1 * ppm, 0.5);
 float2 ph = st > 0.5 ? float2(SR, SR) : (marker > 0.5 ? float2(hx, hy) : max(float2(hx, hy) * unit * ppm, 0.5));
 float2 ext = ph + 1.0;
@@ -190,13 +190,15 @@ paint_mode = param("PaintMode", 0.0)
 outlines = param("Outlines", 1.0)
 opacity = param("Opacity", 1.0)
 status_mode = param("StatusMode", 0.0)
+# The map's width in metres: shapes are sized in metres, so their pixels follow it. Set from Atlas::MapWidthMetres.
+map_metres = param("MapMetres", 7500.0)
 palette = node(unreal.MaterialExpressionTextureObjectParameter, parameter_name="Palette",
                texture=unreal.load_asset("/Engine/EngineResources/WhiteSquareTexture"))
 # Replaced at runtime by the shape atlas (UAtlasSubsystem::GetShapes). White everywhere means every building is a box.
 shapes = node(unreal.MaterialExpressionTextureObjectParameter, parameter_name="Shapes",
               texture=unreal.load_asset("/Engine/EngineResources/WhiteSquareTexture"))
 vs = {"S": scale, "O": offset, "C": corner, "A": a, "B": b, "ZMin": zmin, "ZMax": zmax, "PaintMode": paint_mode,
-      "StatusMode": status_mode, "Pal": palette}
+      "StatusMode": status_mode, "MapMetres": map_metres, "Pal": palette}
 
 position = custom("Instance to window position", CODE_POSITION, Out.CMOT_FLOAT3, vs)
 local = custom("Pixel offset from centre", CODE_LOCAL, Out.CMOT_FLOAT2, vs)

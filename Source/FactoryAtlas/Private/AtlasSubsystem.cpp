@@ -4,8 +4,9 @@
 #include "AtlasModConfig.h"
 #include "AtlasPng.h"
 #include "AtlasRealistic.h"
+#include "AtlasRemoteCall.h"
 
-#include "Algo/Find.h"
+#include "Misc/ScopeExit.h"
 #include "Algo/Sort.h"
 #include "Async/ParallelFor.h"
 #include "Buildables/FGBuildable.h"
@@ -22,6 +23,9 @@
 #include "Buildables/FGBuildablePowerPole.h"
 #include "Buildables/FGBuildableRailroadTrack.h"
 #include "Buildables/FGBuildableResourceExtractorBase.h"
+#include "Buildables/FGBuildableSignBase.h"
+#include "Buildables/FGBuildableSignSupport.h"
+#include "Buildables/FGBuildableSpeedSign.h"
 #include "Buildables/FGBuildableStair.h"
 #include "Buildables/FGBuildableStorage.h"
 #include "Buildables/FGBuildableTradingPost.h"
@@ -36,6 +40,8 @@
 #include "Engine/SimpleConstructionScript.h"
 #include "Engine/StaticMesh.h"
 #include "Engine/Texture2D.h"
+#include "FGMapFunctionLibrary.h"
+#include "FGMinimapCaptureActor.h"
 #include "FactoryAtlas.h"
 #include "FGBlueprintFunctionLibrary.h"
 #include "FGBuildableBeam.h"
@@ -171,20 +177,21 @@ namespace
 			return;
 		}
 
-		// Road Maker (ficsit.app/mod/RoadMaker) draws its own roads on the map, above Atlas's layer. Drawing them here
-		// too only puts a second, worse road under its one, so leave out the road surface and what is painted on it.
-		// Its fences, tunnels, gantries and the like are still drawn by Atlas.
-		for (const UClass* Super = Class; Super; Super = Super->GetSuperClass())
+		// Everything from Road Maker (ficsit.app/mod/RoadMaker) goes in its own category, so it can be hidden in one go:
+		// that mod also draws its roads on the map itself, and some players will want only one of the two.
+		bool bRoadMaker = false;
+		for (const UClass* Super = Class; Super && !bRoadMaker; Super = Super->GetSuperClass())
 		{
-			static const FName RoadMakerRoadClasses[] = {
-				TEXT("RMBuildableRoad"), TEXT("RMBuildableIntersection"), TEXT("RMBuildableLanePaint"), TEXT("RMBuildableMarking") };
-			if (Algo::Find(RoadMakerRoadClasses, Super->GetFName()))
-			{
-				Type.Kind = EKind::Skip;
-				Type.Category = ECategory::Paths;
-				return;
-			}
+			const FString Path = Super->GetPathName();
+			bRoadMaker = Path.StartsWith(TEXT("/RoadMaker/")) || Path.StartsWith(TEXT("/Script/RoadMaker."));
 		}
+		ON_SCOPE_EXIT
+		{
+			if (bRoadMaker && Type.Kind != EKind::Skip)
+			{
+				Type.Category = ECategory::RoadMaker;
+			}
+		};
 
 		bool bSplineLike = false;
 		if (const FArrayProperty* Points = FindPointArray(Class))
@@ -254,6 +261,10 @@ namespace
 			else if (Class->IsChildOf<AFGBuildableWall>()) { Type.Category = ECategory::Walls; }
 			else if (Class->IsChildOf<AFGBuildablePillar>() || Class->IsChildOf<AFGBuildableStair>() || Class->IsChildOf<AFGBuildableWalkway>()
 				|| ClassName.Contains(TEXT("Ladder")) || ClassName.Contains(TEXT("Fence")) || ClassName.Contains(TEXT("Railing"))) { Type.Category = ECategory::Structures; }
+			else if (Class->IsChildOf<AFGBuildableSignBase>() || Class->IsChildOf<AFGBuildableSignSupport>() || Class->IsChildOf<AFGBuildableSpeedSign>())
+			{
+				Type.Category = ECategory::Signs;
+			}
 			else if (Class->IsChildOf<AFGBuildableConveyorLift>()) { Type.Category = ECategory::Lifts; }
 			else if (Class->IsChildOf<AFGBuildableManufacturer>()) { Type.Category = ECategory::Production; }
 			else if (Class->IsChildOf<AFGBuildableResourceExtractorBase>()) { Type.Category = ECategory::Extraction; }
@@ -263,6 +274,9 @@ namespace
 			else if (Class->IsChildOf<AFGBuildableConveyorAttachment>() || Class->IsChildOf<AFGBuildablePipelineAttachment>()) { Type.Category = ECategory::Logistics; }
 			else if (Class->IsChildOf<AFGBuildableTrainPlatform>() || Class->IsChildOf<AFGBuildableDockingStation>()) { Type.Category = ECategory::Stations; }
 			else if (ClassName.Contains(TEXT("Road")) || ClassName.Contains(TEXT("VehiclePath"))) { Type.Category = ECategory::Paths; }
+			// Beam connectors and supports aren't AFGBuildableBeam, so only their names say what they are. Checked last,
+			// so a machine from another mod with "Beam" in its name keeps its own category.
+			else if (ClassName.Contains(TEXT("Beam"))) { Type.Category = ECategory::Structures; }
 
 			FBox Box = Default->GetCombinedClearanceBox();
 			if (!Box.IsValid)
@@ -610,6 +624,50 @@ void Atlas::ForEachTemplateMesh(UClass* Class, TFunctionRef<void(UStaticMesh*, c
 	}
 }
 
+bool Atlas::UpdateMapBounds(const UWorld* World)
+{
+	double West = StockMapWestCm, North = StockMapNorthCm, Width = StockMapWidthCm, Height = StockMapHeightCm;
+	const AFGMinimapCaptureActor* Capture = World ? UFGMapFunctionLibrary::GetMinimapCaptureActor(const_cast<UWorld*>(World)) : nullptr;
+	if (Capture)
+	{
+		// Two points through the game's own world-to-map function give its scale and offset on each axis.
+		const double Step = 100000.0;
+		const FVector2D A = UFGMapFunctionLibrary::GetNormalizedPosition(Capture, FVector::ZeroVector);
+		const FVector2D B = UFGMapFunctionLibrary::GetNormalizedPosition(Capture, FVector(Step, Step, 0.0));
+		const double PerCmX = (B.X - A.X) / Step, PerCmY = (B.Y - A.Y) / Step;
+		// Anything outside 100 m to 1000 km is a broken or rotated capture: keep the stock bounds over a nonsense map.
+		if (PerCmX > 1e-8 && PerCmX < 1e-4 && PerCmY > 1e-8 && PerCmY < 1e-4)
+		{
+			Width = 1.0 / PerCmX;
+			Height = 1.0 / PerCmY;
+			West = -A.X * Width;
+			North = -A.Y * Height;
+		}
+		else
+		{
+			UE_LOG(LogFactoryAtlas, Warning, TEXT("Map bounds: the minimap capture gives %g, %g per cm; using the stock map's"), PerCmX, PerCmY);
+		}
+	}
+	// The stock map within a metre keeps its exact numbers, so nothing on it moves by a rounding.
+	const bool bStock = FMath::Abs(West - StockMapWestCm) < 100.0 && FMath::Abs(North - StockMapNorthCm) < 100.0
+		&& FMath::Abs(Width - StockMapWidthCm) < 100.0 && FMath::Abs(Height - StockMapHeightCm) < 100.0;
+	if (bStock)
+	{
+		West = StockMapWestCm; North = StockMapNorthCm; Width = StockMapWidthCm; Height = StockMapHeightCm;
+	}
+	const bool bChanged = West != MapWestCm || North != MapNorthCm || Width != MapWidthCm || Height != MapHeightCm;
+	MapWestCm = West;
+	MapNorthCm = North;
+	MapWidthCm = Width;
+	MapHeightCm = Height;
+	MapWidthMetres = float(Width / 100.0);
+	bStockMap = bStock;
+	UE_LOG(LogFactoryAtlas, Display, TEXT("Map bounds: %s, west %.0f north %.0f, %.0f x %.0f m%s"),
+		bStock ? TEXT("stock map") : TEXT("not the stock map"), West, North, Width / 100.0, Height / 100.0,
+		Capture ? TEXT("") : TEXT(" (no minimap capture actor)"));
+	return bChanged;
+}
+
 bool UAtlasSubsystem::DoesSupportWorldType(const EWorldType::Type WorldType) const
 {
 	return WorldType == EWorldType::Game || WorldType == EWorldType::PIE;
@@ -638,6 +696,10 @@ void UAtlasSubsystem::Initialize(FSubsystemCollectionBase& Collection)
 void UAtlasSubsystem::OnWorldBeginPlay(UWorld& InWorld)
 {
 	Super::OnWorldBeginPlay(InWorld);
+	if (Atlas::UpdateMapBounds(&InWorld) && bScanned)
+	{
+		bWantsRescan = true; // Placed with the previous world's bounds
+	}
 	Atlas::Minimap::Attach(InWorld);
 }
 
@@ -1128,14 +1190,22 @@ void UAtlasSubsystem::SyncModConfig()
 		Config.bHypertubePorts = false;
 		Config.bRailPorts = false;
 	}
+	else if (Config.bReadOnly)
+	{
+		// Nothing can be dragged from a port on a read-only map, so they would only be clutter.
+		Config.bBeltPorts = false;
+		Config.bPipePorts = false;
+		Config.bHypertubePorts = false;
+		Config.bRailPorts = false;
+	}
 	const bool bSpoilersChanged = Config.bHideSpoilers != Settings.bHideSpoilers;
-	const bool bBasicStarted = Config.bBasic && !Settings.bBasic;
+	const bool bReadOnlyStarted = (Config.bBasic || Config.bReadOnly) && !(Settings.bBasic || Settings.bReadOnly);
 	Settings = Config;
 	if (bSpoilersChanged)
 	{
 		SetSpoilersHidden(Config.bHideSpoilers);
 	}
-	if (bBasicStarted)
+	if (bReadOnlyStarted)
 	{
 		LeaveMapTools();
 		ClearHover();
@@ -1154,6 +1224,7 @@ void UAtlasSubsystem::LeaveMapTools()
 		if (IsDismantling(View)) { SetDismantling(View, false); }
 		if (IsChangingRecipes(View)) { SetChangingRecipes(View, false); }
 		if (IsConnecting(View)) { SetConnecting(View, false); }
+		if (IsPainting(View)) { SetPainting(View, false); }
 	}
 	ClearSelection();
 }
@@ -1460,6 +1531,7 @@ FFactoryState UAtlasSubsystem::GetSelectionState() const
 
 	State.bValid = true;
 	State.bAuthority = Building->HasAuthority();
+	State.bCanAdjust = State.bAuthority || CanAskHost();
 	if (const int32* TypeId = TypeIndex.Find(Building->GetClass()))
 	{
 		State.Name = Types[*TypeId].Name;
@@ -1478,6 +1550,20 @@ FFactoryState UAtlasSubsystem::GetSelectionState() const
 	CallGetter(Building, TEXT("GetCurrentMaxProductionBoost"), State.MaxBoost);
 	CallGetter(Building, TEXT("IsProductionPaused"), State.bPaused);
 	CallGetter(Building, TEXT("GetProductivity"), State.Productivity);
+
+	// A change asked of the host shows at once rather than when the machine replicates it.
+	constexpr double AskedShowSeconds = 4.0;
+	if (AskedAdjust.Building == Building && FPlatformTime::Seconds() - AskedAdjust.Seconds < AskedShowSeconds)
+	{
+		if (AskedAdjust.Clock.IsSet())
+		{
+			State.Pending = AskedAdjust.Clock.GetValue();
+		}
+		if (AskedAdjust.bPaused.IsSet())
+		{
+			State.bPaused = AskedAdjust.bPaused.GetValue();
+		}
+	}
 	State.bCanBoost = ReadBoolProperty(Building, TEXT("mCanChangeProductionBoost"));
 
 	// Each power shard adds 50 percentage points on top of 100%.
@@ -1583,54 +1669,40 @@ void UAtlasSubsystem::SetPickedRecipe(UClass* MachineClass, UClass* Recipe)
 	{
 		return;
 	}
-	if (!CanBuildBelts())
+	UAtlasRemoteCallObject* Host = CanAskHost() ? HostCalls() : nullptr;
+	if (!Host && !CanBuildBelts())
 	{
-		ShowCantBuild(TEXT("Recipes can only be changed from the map in single player or as the host."));
+		ShowCantBuild(TEXT("Recipes can only be changed from the map in single player, as the host, or by asking the host."));
 		return;
 	}
-	int32 Changed = 0;
-	int32 Already = 0;
-	int32 Failed = 0;
+	TArray<AFGBuildable*> Machines;
 	for (const FDismantleTarget& Target : Dismantle.Targets)
 	{
 		AFGBuildable* Building = Target.Actor.Get();
-		if (!IsValid(Building) || Building->GetClass() != MachineClass)
+		if (IsValid(Building) && Building->GetClass() == MachineClass)
 		{
-			continue;
-		}
-		TSubclassOf<UFGRecipe> Current;
-		CallGetter(Building, TEXT("GetCurrentRecipe"), Current);
-		if (Current.Get() == Recipe)
-		{
-			Already++; // Left alone, so its items stay where they are
-			continue;
-		}
-		if (SetMachineRecipe(Building, Recipe))
-		{
-			Changed++;
-		}
-		else
-		{
-			Failed++;
+			Machines.Add(Building);
 		}
 	}
 
-	const FText RecipeName = UFGRecipe::GetRecipeName(TSubclassOf<UFGRecipe>(Recipe));
-	const FText MachineName = Types[TypeFor(MachineClass)].Name;
-	UE_LOG(LogFactoryAtlas, Display, TEXT("Recipe pick: %d %s set to %s, %d already ran it, %d refused"),
-		Changed, *MachineName.ToString(), *Recipe->GetName(), Already, Failed);
-	FString Text = FString::Printf(TEXT("%d %s now make %s."), Changed, *MachineName.ToString(), *RecipeName.ToString());
-	if (Already > 0)
+	if (Host)
 	{
-		Text += FString::Printf(TEXT(" %d already did."), Already);
+		// The host skips the ones already running it and answers with the counts.
+		Host->Server_SetRecipe(Machines, TSubclassOf<UFGRecipe>(Recipe));
+		ShowToast(FText::FromString(TEXT("Asked the host to change the recipe.")));
 	}
-	if (Failed > 0)
+	else
 	{
-		Text += FString::Printf(TEXT(" The game refused %d."), Failed);
+		AtlasHost::FRecipeResult Result = AtlasHost::SetRecipes(BeltPlayer(), Machines, Recipe);
+		Result.MachineName = Types[TypeFor(MachineClass)].Name;
+		UE_LOG(LogFactoryAtlas, Display, TEXT("Recipe pick: %d %s set to %s, %d already ran it, %d refused"),
+			Result.Changed, *Result.MachineName.ToString(), *Recipe->GetName(), Result.Already, Result.Failed);
+		const bool bNothing = Result.Changed == 0 && Result.Already == 0;
+		ShowToast(FText::FromString(Result.Describe(Recipe)), bNothing);
+		PlayClipboardSound(bNothing ? EClipboardSound::Error : EClipboardSound::Paste);
+		bRecipeIconsDirty = true;
+		bPortsDirty = true; // A new recipe can change which ports a machine uses
 	}
-	ShowToast(FText::FromString(Text), Changed == 0 && Already == 0);
-	PlayClipboardSound(Changed == 0 && Already == 0 ? EClipboardSound::Error : EClipboardSound::Paste);
-	bPortsDirty = true; // A new recipe can change which ports a machine uses
 
 	// This kind of machine is done, so it leaves the pick and its list closes; other kinds still picked keep theirs.
 	Dismantle.Targets.RemoveAll([MachineClass](const FDismantleTarget& Target)
@@ -1644,27 +1716,49 @@ void UAtlasSubsystem::SetPickedRecipe(UClass* MachineClass, UClass* Recipe)
 
 bool UAtlasSubsystem::SetSelectedRecipe(UClass* Recipe)
 {
-	return SetMachineRecipe(Selected.Get(), Recipe);
+	AFGBuildable* Building = Selected.Get();
+	if (Building && !Building->HasAuthority())
+	{
+		UAtlasRemoteCallObject* Host = CanAskHost() ? HostCalls() : nullptr;
+		if (!Host || !Building->IsA<AFGBuildableManufacturer>() || !Recipe)
+		{
+			return false;
+		}
+		Host->Server_SetRecipe({ Building }, TSubclassOf<UFGRecipe>(Recipe));
+		ShowToast(FText::FromString(TEXT("Asked the host to change the recipe.")));
+		return true;
+	}
+	return SetMachineRecipe(Building, Recipe);
 }
 
 bool UAtlasSubsystem::SetMachineRecipe(AFGBuildable* Building, UClass* Recipe)
 {
-	if (!Building || !Building->HasAuthority() || !Building->IsA<AFGBuildableManufacturer>() || !Recipe)
+	const bool bSet = AtlasHost::SetMachineRecipe(BeltPlayer(), Building, Recipe);
+	bRecipeIconsDirty = true;
+	return bSet;
+}
+
+bool AtlasHost::SetMachineRecipe(AFGCharacterPlayer* Player, AFGBuildable* Building, UClass* Recipe)
+{
+	if (!IsValid(Building) || !Building->HasAuthority() || !Building->IsA<AFGBuildableManufacturer>() || !Recipe)
 	{
+		return false;
+	}
+	if (!Player)
+	{
+		UE_LOG(LogFactoryAtlas, Warning, TEXT("Recipe change skipped: no player character to receive the machine's items"));
+		return false;
+	}
+	// A client names the recipe, so the host checks the machine can run it and that it is unlocked.
+	const bool bAvailable = MachineRecipeOptions(Building, 1.f).ContainsByPredicate([Recipe](const FRecipeOption& Option) { return Option.Recipe == Recipe; });
+	if (!bAvailable)
+	{
+		UE_LOG(LogFactoryAtlas, Warning, TEXT("Recipe change skipped: %s can't run %s"), *Building->GetName(), *Recipe->GetName());
 		return false;
 	}
 
 	// Same order as the machine's own screen: hand the old items to the player (a crate drops for any
 	// that do not fit), then switch.
-	APlayerController* Controller = GetWorld()->GetFirstPlayerController();
-	AFGPlayerController* Player = Cast<AFGPlayerController>(Controller);
-	AFGCharacterPlayer* Pawn = Player ? Cast<AFGCharacterPlayer>(Player->GetControlledCharacter()) : nullptr;
-	if (!Pawn)
-	{
-		UE_LOG(LogFactoryAtlas, Warning, TEXT("Recipe change skipped: no player character to receive the machine's items"));
-		return false;
-	}
-
 	for (const TCHAR* Name : { TEXT("MoveOrDropInputInventory"), TEXT("MoveOrDropOutputInventory") })
 	{
 		FReflectedCall Call(Building, Name);
@@ -1674,7 +1768,7 @@ bool UAtlasSubsystem::SetMachineRecipe(AFGBuildable* Building, UClass* Recipe)
 			UE_LOG(LogFactoryAtlas, Warning, TEXT("Recipe change skipped: %s not found"), Name);
 			return false;
 		}
-		*Argument = Pawn;
+		*Argument = Player;
 		Call.Invoke();
 	}
 
@@ -1687,7 +1781,6 @@ bool UAtlasSubsystem::SetMachineRecipe(AFGBuildable* Building, UClass* Recipe)
 	}
 	*Argument = Recipe;
 	SetRecipe.Invoke();
-	bRecipeIconsDirty = true;
 
 	TSubclassOf<UFGRecipe> Now;
 	CallGetter(Building, TEXT("GetCurrentRecipe"), Now);
@@ -1695,30 +1788,138 @@ bool UAtlasSubsystem::SetMachineRecipe(AFGBuildable* Building, UClass* Recipe)
 	return Now.Get() == Recipe;
 }
 
+AtlasHost::FRecipeResult AtlasHost::SetRecipes(AFGCharacterPlayer* Player, const TArray<AFGBuildable*>& Machines, UClass* Recipe)
+{
+	FRecipeResult Result;
+	for (AFGBuildable* Building : Machines)
+	{
+		if (!IsValid(Building))
+		{
+			continue;
+		}
+		if (Result.MachineName.IsEmpty())
+		{
+			Result.MachineName = Building->mDisplayName;
+		}
+		TSubclassOf<UFGRecipe> Current;
+		CallGetter(Building, TEXT("GetCurrentRecipe"), Current);
+		if (Current.Get() == Recipe)
+		{
+			Result.Already++; // Left alone, so its items stay where they are
+			continue;
+		}
+		if (SetMachineRecipe(Player, Building, Recipe))
+		{
+			Result.Changed++;
+		}
+		else
+		{
+			Result.Failed++;
+		}
+	}
+	return Result;
+}
+
+FString AtlasHost::FRecipeResult::Describe(UClass* Recipe) const
+{
+	const FText RecipeName = UFGRecipe::GetRecipeName(TSubclassOf<UFGRecipe>(Recipe));
+	FString Text = FString::Printf(TEXT("%d %s now make %s."), Changed, *MachineName.ToString(), *RecipeName.ToString());
+	if (Already > 0)
+	{
+		Text += FString::Printf(TEXT(" %d already did."), Already);
+	}
+	if (Failed > 0)
+	{
+		Text += FString::Printf(TEXT(" The game refused %d."), Failed);
+	}
+	return Text;
+}
+
 void UAtlasSubsystem::SetSelectedClock(float Potential)
 {
 	AFGBuildable* Building = Selected.Get();
-	if (!Building || !Building->HasAuthority())
+	if (!Building)
 	{
 		return;
 	}
+	if (Building->HasAuthority())
+	{
+		AtlasHost::SetMachineClock(Building, Potential);
+		return;
+	}
+	UAtlasRemoteCallObject* Host = CanAskHost() ? HostCalls() : nullptr;
 	const FFactoryState State = GetSelectionState();
-	if (!State.bCanChangeClock)
+	if (!Host || !State.bCanChangeClock)
 	{
 		return;
 	}
-	// The game's own field takes four decimals of a percent (33.3333%); match it so presets like 1/3 stay exact there.
+	// Shown at once; the host clamps it again with the machine's own limits.
 	const float Clamped = FMath::RoundToFloat(FMath::Clamp(Potential, State.Min, State.Max) * 1000000.f) / 1000000.f;
-	CallSetter(Building, TEXT("SetPendingPotential"), Clamped);
+	if (AskedAdjust.Building != Building)
+	{
+		AskedAdjust = FAskedAdjust();
+		AskedAdjust.Building = Building;
+	}
+	AskedAdjust.Clock = Clamped;
+	AskedAdjust.Seconds = FPlatformTime::Seconds();
+	Host->Server_SetClock(Building, Clamped);
 }
 
 void UAtlasSubsystem::SetSelectedPaused(bool bPaused)
 {
 	AFGBuildable* Building = Selected.Get();
-	if (Building && Building->HasAuthority())
+	if (!Building)
 	{
-		CallSetter(Building, TEXT("SetIsProductionPaused"), bPaused);
+		return;
 	}
+	if (Building->HasAuthority())
+	{
+		AtlasHost::SetMachinePaused(Building, bPaused);
+		return;
+	}
+	UAtlasRemoteCallObject* Host = CanAskHost() ? HostCalls() : nullptr;
+	if (!Host)
+	{
+		return;
+	}
+	if (AskedAdjust.Building != Building)
+	{
+		AskedAdjust = FAskedAdjust();
+		AskedAdjust.Building = Building;
+	}
+	AskedAdjust.bPaused = bPaused;
+	AskedAdjust.Seconds = FPlatformTime::Seconds();
+	Host->Server_SetPaused(Building, bPaused);
+}
+
+bool AtlasHost::SetMachineClock(AFGBuildable* Building, float Potential)
+{
+	if (!IsValid(Building) || !Building->HasAuthority() || !Building->IsA<AFGBuildableFactory>())
+	{
+		return false;
+	}
+	bool bCanChange = false;
+	float Min = 0.01f;
+	float Max = 1.f;
+	CallGetter(Building, TEXT("GetCanChangePotential"), bCanChange);
+	CallGetter(Building, TEXT("GetCurrentMinPotential"), Min);
+	CallGetter(Building, TEXT("GetCurrentMaxPotential"), Max);
+	if (!bCanChange)
+	{
+		return false;
+	}
+	// The game's own field takes four decimals of a percent (33.3333%); match it so presets like 1/3 stay exact there.
+	const float Clamped = FMath::RoundToFloat(FMath::Clamp(Potential, Min, FMath::Max(Min, Max)) * 1000000.f) / 1000000.f;
+	return CallSetter(Building, TEXT("SetPendingPotential"), Clamped);
+}
+
+bool AtlasHost::SetMachinePaused(AFGBuildable* Building, bool bPaused)
+{
+	if (!IsValid(Building) || !Building->HasAuthority() || !Building->IsA<AFGBuildableFactory>())
+	{
+		return false;
+	}
+	return CallSetter(Building, TEXT("SetIsProductionPaused"), bPaused);
 }
 
 bool UAtlasSubsystem::IsPointOnMap(const FVector2f& ScreenPosition, EView View) const
@@ -3195,6 +3396,10 @@ void UAtlasSubsystem::CollectTargetsInBox(const FVector2f& Min, const FVector2f&
 		{
 			return true;
 		}
+		if (Purpose == EPickPurpose::Paint && !CanPaintTarget(Target))
+		{
+			return true;
+		}
 		if (Out.Num() >= Limit)
 		{
 			bOutCapped = true;
@@ -3222,9 +3427,9 @@ void UAtlasSubsystem::CollectTargetsInBox(const FVector2f& Min, const FVector2f&
 			return;
 		}
 	}
-	if (Purpose != EPickPurpose::Dismantle)
+	if (Purpose != EPickPurpose::Dismantle && Purpose != EPickPurpose::Paint)
 	{
-		return; // Foundations and walls run no recipes
+		return; // Foundations and walls run no recipes and take no power
 	}
 	for (const auto& Pair : Lightweights->GetAllLightweightBuildableInstances())
 	{

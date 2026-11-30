@@ -1184,3 +1184,347 @@ void UAtlasSubsystem::PasteToSelected()
 	}
 	Finish();
 }
+
+// Paint mode: the pick's buildings take a color or pattern all at once. Each building goes through the same code a
+// change in its own panel does, selected for the moment, so what it is offered, what it costs and how a foundation's
+// map record is swapped all stay the same.
+
+namespace AtlasCustomize
+{
+	UClass* ClassOf(const FDismantleTarget& Target)
+	{
+		if (Target.Class)
+		{
+			return Target.Class;
+		}
+		const AFGBuildable* Actor = Target.Actor.Get();
+		return Actor ? Actor->GetClass() : nullptr;
+	}
+
+	/** Whether two looks are the same as far as paint mode changes them. */
+	bool SameLook(const FFactoryCustomizationData& A, const FFactoryCustomizationData& B)
+	{
+		return A.SwatchDesc == B.SwatchDesc && A.PatternDesc == B.PatternDesc && A.PatternRotation == B.PatternRotation
+			&& A.OverrideColorData == B.OverrideColorData;
+	}
+
+	void MergeOptions(TArray<FCustomizeOption>& Into, const TArray<FCustomizeOption>& From)
+	{
+		for (const FCustomizeOption& Option : From)
+		{
+			if (!Offers(Into, Option.Desc))
+			{
+				Into.Add(Option);
+			}
+		}
+	}
+}
+
+bool UAtlasSubsystem::CanPaintTarget(const FDismantleTarget& Target) const
+{
+	UClass* Class = ClassOf(Target);
+	UObject* Object = Target.bLightweight ? (Class ? Class->GetDefaultObject() : nullptr) : Target.Actor.Get();
+	if (!IsValid(Object))
+	{
+		return false;
+	}
+	IFGColorInterface* Colorable = Cast<IFGColorInterface>(Object);
+	return Colorable && Colorable->GetCanBeColored_Native() && !Colorable->IsColorApplicationDeferred();
+}
+
+void UAtlasSubsystem::ForEachPaintTarget(TFunctionRef<bool(const FDismantleTarget&)> Each)
+{
+	// Everything a selection carries, as ActOnSelection keeps it, so the panel of whatever was selected is untouched.
+	const TWeakObjectPtr<AFGBuildable> OldActor = Selected;
+	const FLightweightBuildableInstanceRef OldLightweight = SelectedLightweight;
+	const bool bOldLightweight = bSelectedLightweight;
+	FCustomizeOptions OldOptions = CustomizeOptions;
+	TArray<TObjectPtr<UTexture2D>> OldIcons = CustomizeIcons;
+	const FText OldError = CustomizeError;
+
+	// What a building is offered depends on its kind, so it is worked out once per kind, not per building.
+	TMap<UClass*, FCustomizeOptions> OptionsOf;
+	// Copies: a change may refresh the pick under the loop.
+	const TArray<FDismantleTarget> Targets = Dismantle.Targets;
+	const TSet<uint64> Excluded = Dismantle.PaintExcluded;
+	for (const FDismantleTarget& Target : Targets)
+	{
+		UClass* Class = ClassOf(Target);
+		if (!Class || (!Excluded.IsEmpty() && Excluded.Contains(PickKey(Target))))
+		{
+			continue;
+		}
+		if (Target.bLightweight)
+		{
+			if (!Target.Lightweight.IsValid())
+			{
+				continue;
+			}
+			Selected = nullptr;
+			SelectedLightweight = Target.Lightweight;
+			bSelectedLightweight = true;
+		}
+		else
+		{
+			AFGBuildable* Actor = Target.Actor.Get();
+			if (!IsValid(Actor))
+			{
+				continue;
+			}
+			Selected = Actor;
+			SelectedLightweight = FLightweightBuildableInstanceRef();
+			bSelectedLightweight = false;
+		}
+		if (const FCustomizeOptions* Known = OptionsOf.Find(Class))
+		{
+			CustomizeOptions = *Known;
+		}
+		else
+		{
+			RefreshCustomizeOptions();
+			PaintIcons.Append(CustomizeIcons);
+			OptionsOf.Add(Class, CustomizeOptions);
+		}
+		if (!Each(Target))
+		{
+			break;
+		}
+	}
+
+	Selected = OldActor;
+	SelectedLightweight = OldLightweight;
+	bSelectedLightweight = bOldLightweight;
+	CustomizeOptions = MoveTemp(OldOptions);
+	CustomizeIcons = MoveTemp(OldIcons);
+	CustomizeError = OldError;
+}
+
+void UAtlasSubsystem::RefreshPaintPick()
+{
+	FPaintPick& Paint = Dismantle.Paint;
+	Paint = FPaintPick();
+	PaintVersion++;
+	if (Dismantle.Purpose != EPickPurpose::Paint)
+	{
+		Dismantle.PaintExcluded.Reset();
+		return;
+	}
+
+	// Filtered-out buildings that have since left the pick are forgotten, so picking them again paints them.
+	TSet<uint64> Picked;
+	for (const FDismantleTarget& Target : Dismantle.Targets)
+	{
+		Picked.Add(PickKey(Target));
+	}
+	for (auto It = Dismantle.PaintExcluded.CreateIterator(); It; ++It)
+	{
+		if (!Picked.Contains(*It))
+		{
+			It.RemoveCurrent();
+		}
+	}
+
+	TMap<UClass*, int32> KindOf;
+	for (const FDismantleTarget& Target : Dismantle.Targets)
+	{
+		UClass* Class = ClassOf(Target);
+		if (!Class)
+		{
+			continue;
+		}
+		int32* Found = KindOf.Find(Class);
+		if (!Found)
+		{
+			FPaintKind Kind;
+			Kind.Class = Class;
+			Kind.Name = Types[TypeFor(Class)].Name;
+			Found = &KindOf.Add(Class, Paint.Kinds.Add(MoveTemp(Kind)));
+		}
+		FPaintKind& Kind = Paint.Kinds[*Found];
+		Kind.Count++;
+		if (Dismantle.PaintExcluded.Contains(PickKey(Target)))
+		{
+			Kind.Excluded++;
+		}
+	}
+	Paint.Kinds.Sort([](const FPaintKind& A, const FPaintKind& B)
+	{
+		return A.Count != B.Count ? A.Count > B.Count : A.Name.CompareTo(B.Name) < 0;
+	});
+
+	// What the painted buildings take between them, and whether they all look alike now.
+	PaintIcons.Reset();
+	TSet<UClass*> Merged;
+	bool bFirst = true;
+	ForEachPaintTarget([&](const FDismantleTarget& Target)
+	{
+		Paint.Painted++;
+		UClass* Class = ClassOf(Target);
+		if (!Merged.Contains(Class))
+		{
+			Merged.Add(Class);
+			MergeOptions(Paint.Options.Swatches, CustomizeOptions.Swatches);
+			MergeOptions(Paint.Options.Finishes, CustomizeOptions.Finishes);
+			// "None" stays first, as the selection's own list has it.
+			MergeOptions(Paint.Options.Patterns, CustomizeOptions.Patterns);
+			Paint.Options.CustomSwatch = Paint.Options.CustomSwatch ? Paint.Options.CustomSwatch : CustomizeOptions.CustomSwatch;
+		}
+		const FCustomizeState Now = GetCustomizeState();
+		if (bFirst)
+		{
+			bFirst = false;
+			Paint.Swatch = Now.Swatch;
+			Paint.Pattern = Now.Pattern;
+			Paint.bCustom = Now.bCustom;
+			Paint.CustomPrimary = Now.CustomPrimary;
+			Paint.CustomSecondary = Now.CustomSecondary;
+			Paint.Finish = Now.Finish;
+			return true;
+		}
+		Paint.bSwatchMixed |= Now.Swatch != Paint.Swatch;
+		Paint.bPatternMixed |= Now.Pattern != Paint.Pattern;
+		Paint.bCustom &= Now.bCustom && Now.CustomPrimary.Equals(Paint.CustomPrimary) && Now.CustomSecondary.Equals(Paint.CustomSecondary);
+		return true;
+	});
+	if (Paint.bSwatchMixed)
+	{
+		Paint.Swatch = nullptr;
+		Paint.bCustom = false;
+	}
+	if (Paint.bPatternMixed)
+	{
+		Paint.Pattern = nullptr;
+	}
+}
+
+void UAtlasSubsystem::PaintPicked(const TCHAR* What, TFunctionRef<void()> Change)
+{
+	if (!Dismantle.bMode || Dismantle.Purpose != EPickPurpose::Paint)
+	{
+		return;
+	}
+	if (!CanBuildBelts())
+	{
+		ShowCantBuild(TEXT("Buildings can only be painted from the map in single player or as the host."));
+		return;
+	}
+	if (Dismantle.Paint.Painted == 0)
+	{
+		ShowToast(FText::FromString(TEXT("Nothing to paint. Click buildings or drag a box over them first.")), true);
+		PlayClipboardSound(EClipboardSound::Error);
+		return;
+	}
+
+	int32 Changed = 0;
+	int32 Unchanged = 0;
+	FText Stopped;
+	ForEachPaintTarget([&](const FDismantleTarget&)
+	{
+		const TOptional<FFactoryCustomizationData> Before = CurrentData(bSelectedLightweight, SelectedLightweight, Selected);
+		CustomizeError = FText::GetEmpty();
+		Change();
+		if (!CustomizeError.IsEmpty())
+		{
+			// Most often the inventory ran out of what a pattern or finish costs; the rest would fail the same way.
+			Stopped = CustomizeError;
+			return false;
+		}
+		const TOptional<FFactoryCustomizationData> After = CurrentData(bSelectedLightweight, SelectedLightweight, Selected);
+		if (Before && After && !SameLook(*Before, *After))
+		{
+			Changed++;
+		}
+		else
+		{
+			Unchanged++;
+		}
+		return true;
+	});
+
+	FString Text = FString::Printf(TEXT("%s %d building%s"), What, Changed, Changed == 1 ? TEXT("") : TEXT("s"));
+	if (!Stopped.IsEmpty())
+	{
+		Text += FString::Printf(TEXT(", then stopped: %s"), *Stopped.ToString());
+	}
+	else if (Unchanged > 0)
+	{
+		Text += FString::Printf(TEXT("; %d already had it or can't take it."), Unchanged);
+	}
+	else
+	{
+		Text += TEXT(".");
+	}
+	UE_LOG(LogFactoryAtlas, Display, TEXT("Paint: %s"), *Text);
+	ShowToast(FText::FromString(Text), Changed == 0 || !Stopped.IsEmpty());
+	PlayClipboardSound(Changed == 0 ? EClipboardSound::Error : EClipboardSound::Paste);
+	RefreshPaintPick();
+	SelectionVersion++; // A selected building that was in the pick shows its new look
+}
+
+void UAtlasSubsystem::SetPickedSwatch(UClass* Swatch)
+{
+	PaintPicked(TEXT("Painted"), [this, Swatch]() { SetSelectedSwatch(Swatch); });
+}
+
+void UAtlasSubsystem::SetPickedCustomColor(const FLinearColor& Primary, const FLinearColor& Secondary, UClass* Finish)
+{
+	PaintPicked(TEXT("Painted"), [this, &Primary, &Secondary, Finish]()
+	{
+		// A building that doesn't take the finish still takes the colors.
+		const bool bTakesFinish = !Finish || Offers(CustomizeOptions.Finishes, Finish);
+		SetSelectedCustomColor(Primary, Secondary, bTakesFinish ? Finish : nullptr);
+	});
+}
+
+void UAtlasSubsystem::SetPickedPattern(UClass* Pattern)
+{
+	PaintPicked(Pattern && !IsRemover(Pattern) ? TEXT("Patterned") : TEXT("Took the pattern off"), [this, Pattern]()
+	{
+		// Each kind has its own "None" first in its list, so no pattern is asked for as that kind's own.
+		if (!Pattern || IsRemover(Pattern))
+		{
+			if (!CustomizeOptions.Patterns.IsEmpty())
+			{
+				SetSelectedPattern(CustomizeOptions.Patterns[0].Desc);
+			}
+			return;
+		}
+		SetSelectedPattern(Pattern);
+	});
+}
+
+void UAtlasSubsystem::RotatePickedPattern()
+{
+	PaintPicked(TEXT("Turned the pattern of"), [this]() { RotateSelectedPattern(); });
+}
+
+void UAtlasSubsystem::TogglePaintKind(UClass* Class)
+{
+	if (!Dismantle.bMode || Dismantle.Purpose != EPickPurpose::Paint || !Class)
+	{
+		return;
+	}
+	TArray<uint64> Keys;
+	bool bAllOut = true;
+	for (const FDismantleTarget& Target : Dismantle.Targets)
+	{
+		if (ClassOf(Target) == Class)
+		{
+			const uint64 Key = PickKey(Target);
+			Keys.Add(Key);
+			bAllOut &= Dismantle.PaintExcluded.Contains(Key);
+		}
+	}
+	for (const uint64 Key : Keys)
+	{
+		if (bAllOut)
+		{
+			Dismantle.PaintExcluded.Remove(Key);
+		}
+		else
+		{
+			Dismantle.PaintExcluded.Add(Key);
+		}
+	}
+	RefreshDismantle();
+}

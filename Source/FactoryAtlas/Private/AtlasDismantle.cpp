@@ -3,6 +3,8 @@
 // disqualifier, or one that can't be dismantled at all) stays, and the refund is the build gun's: into the inventory,
 // with anything that doesn't fit left in a crate by the player. A multiplayer client asks the host to do it.
 // Recipe mode (Alt+R) shares the picking, machines only; the recipe change itself is in AtlasSubsystem.cpp.
+// Paint mode (Alt+C) shares it too, for anything that takes paint; there a click on a picked building filters it out
+// of the paint and back in rather than unpicking it. The painting itself is in AtlasCustomize.cpp.
 
 #include "AtlasSubsystem.h"
 
@@ -85,6 +87,11 @@ namespace AtlasDismantleDetail
 }
 using namespace AtlasDismantleDetail;
 
+uint64 UAtlasSubsystem::PickKey(const FDismantleTarget& Target)
+{
+	return TargetKey(Target);
+}
+
 void UAtlasSubsystem::SetPicking(EView View, EPickPurpose Purpose, bool bOn)
 {
 	if (!bOn)
@@ -98,10 +105,13 @@ void UAtlasSubsystem::SetPicking(EView View, EPickPurpose Purpose, bool bOn)
 		RefreshDismantle();
 		return;
 	}
-	if (Purpose == EPickPurpose::Recipe ? !CanBuildBelts() : !CanDismantleOrWire())
+	const bool bHostOnly = Purpose == EPickPurpose::Recipe || Purpose == EPickPurpose::Paint;
+	if (bHostOnly ? !CanBuildBelts() : !CanDismantleOrWire())
 	{
 		ShowCantBuild(Purpose == EPickPurpose::Recipe
 			? TEXT("Recipes can only be changed from the map in single player or as the host.")
+			: Purpose == EPickPurpose::Paint
+			? TEXT("Buildings can only be painted from the map in single player or as the host.")
 			: Purpose == EPickPurpose::Power
 			? TEXT("Power lines can only be built from the map in single player or as the host.")
 			: TEXT("Buildings can only be dismantled from the map in single player or as the host."));
@@ -248,11 +258,26 @@ void UAtlasSubsystem::ReleaseDismantle(EView View)
 		}
 		if (!PickAccepts(Target))
 		{
-			ShowToast(FText::FromString(TEXT("Only machines that run a recipe can be picked here.")), true);
+			ShowToast(FText::FromString(Dismantle.Purpose == EPickPurpose::Paint ? TEXT("That building can't be painted.")
+				: Dismantle.Purpose == EPickPurpose::Power ? TEXT("That building has no power connection.")
+				: TEXT("Only machines that run a recipe can be picked here.")), true);
 			PlayClipboardSound(EClipboardSound::Error);
 			return;
 		}
 		const int32 Found = Dismantle.Targets.IndexOfByPredicate([&Target](const FDismantleTarget& Other) { return SameTarget(Other, Target); });
+
+		// Paint mode: a picked building is filtered out of the paint, or back in, and stays picked either way, so
+		// the highlight shows exactly what a change would reach.
+		if (Dismantle.Purpose == EPickPurpose::Paint && Found != INDEX_NONE)
+		{
+			const uint64 Key = TargetKey(Target);
+			if (Dismantle.PaintExcluded.Remove(Key) == 0)
+			{
+				Dismantle.PaintExcluded.Add(Key);
+			}
+			RefreshDismantle();
+			return;
+		}
 
 		// A building from a blueprint, or a row built from the map, brings its whole group, as the game's blueprint
 		// dismantle does.
@@ -392,6 +417,7 @@ bool UAtlasSubsystem::ClearDismantle()
 		return false;
 	}
 	Dismantle.Targets.Reset();
+	Dismantle.PaintExcluded.Reset();
 	Dismantle.bCapped = false;
 	RefreshDismantle();
 	return true;
@@ -408,6 +434,10 @@ bool UAtlasSubsystem::PickAccepts(const FDismantleTarget& Target) const
 	{
 		return IsWirable(Building);
 	}
+	if (Dismantle.Purpose == EPickPurpose::Paint)
+	{
+		return CanPaintTarget(Target);
+	}
 	return IsValid(Building) && Building->IsA<AFGBuildableManufacturer>();
 }
 
@@ -416,21 +446,27 @@ void UAtlasSubsystem::RefreshDismantle()
 	// The recipe list and the power plan follow the pick itself, not a box still being dragged.
 	const bool bRecipe = Dismantle.Purpose == EPickPurpose::Recipe;
 	const bool bPower = Dismantle.Purpose == EPickPurpose::Power;
+	const bool bPaint = Dismantle.Purpose == EPickPurpose::Paint;
 	if (!Dismantle.bPreview)
 	{
 		GroupRecipes();
 		RecipeGroupsVersion++;
 		PlanPower();
+		RefreshPaintPick();
 	}
 
-	// The picked shapes on the map: red to dismantle, the accent colour for a recipe change or a connection. A
-	// building connect mode can't reach is red.
+	// The picked shapes on the map: red to dismantle, the accent colour for a recipe change, a connection or paint.
+	// A building connect mode can't reach is red; one filtered out of the paint isn't drawn at all.
 	const TArray<FDismantleTarget>& Shown = Dismantle.Shown();
 	const TArray<bool>& Stranded = Dismantle.Power.Stranded;
 	DismantleRecords.Reset();
 	for (int32 Index = 0; Index < Shown.Num(); Index++)
 	{
-		const bool bRed = bPower ? (!Dismantle.bPreview && Stranded.IsValidIndex(Index) && Stranded[Index]) : !bRecipe;
+		if (bPaint && !Dismantle.PaintExcluded.IsEmpty() && Dismantle.PaintExcluded.Contains(TargetKey(Shown[Index])))
+		{
+			continue;
+		}
+		const bool bRed = bPower ? (!Dismantle.bPreview && Stranded.IsValidIndex(Index) && Stranded[Index]) : !bRecipe && !bPaint;
 		for (const FVector4f& Record : Shown[Index].Records)
 		{
 			const FDecoded Decoded(Record);
@@ -451,7 +487,7 @@ void UAtlasSubsystem::RefreshDismantle()
 		return; // The card shows the plan instead
 	}
 	CountDismantle();
-	if (bRecipe)
+	if (bRecipe || bPaint)
 	{
 		return;
 	}

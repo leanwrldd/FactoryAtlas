@@ -2,6 +2,7 @@
 
 #include "AtlasMapWindow.h"
 #include "AtlasRealistic.h"
+#include "AtlasRemoteCall.h"
 #include "AtlasSubsystem.h"
 #include "FactoryAtlas.h"
 #include "Blueprint/WidgetTree.h"
@@ -723,8 +724,8 @@ public:
 			.Padding(TAttribute<FMargin>::CreateLambda([this]() { return FMargin(0.f, 0.f, 0.f, View == EView::Game ? HintInset + 106.f : 12.f); }))
 			[
 				SNew(SHorizontalBox)
-				// Basic map has no tools and takes no clicks, so neither the tool tiles nor the key hints show.
-				.Visibility_Lambda([]() { const UAtlasSubsystem* Atlas = Sub(); return Atlas && Atlas->IsBasic() ? EVisibility::Collapsed : EVisibility::SelfHitTestInvisible; })
+				// Basic and read-only map have no tools and take no clicks, so neither the tool tiles nor the key hints show.
+				.Visibility_Lambda([]() { const UAtlasSubsystem* Atlas = Sub(); return Atlas && Atlas->IsReadOnly() ? EVisibility::Collapsed : EVisibility::SelfHitTestInvisible; })
 				+ SHorizontalBox::Slot().AutoWidth().Padding(FMargin(2.f, 0.f))
 				[
 					SAssignNew(MeasureTile, SBox)[MakeMeasureTile()]
@@ -769,6 +770,16 @@ public:
 						MakeModeTile(TEXT("Recipes"), TEXT("Alt + R"),
 							[this]() { const UAtlasSubsystem* Atlas = Sub(); return Atlas && Atlas->IsChangingRecipes(View); },
 							[this]() { if (UAtlasSubsystem* Atlas = Sub()) { Atlas->SetChangingRecipes(View, !Atlas->IsChangingRecipes(View)); } })
+					]
+				]
+				+ SHorizontalBox::Slot().AutoWidth().Padding(FMargin(2.f, 0.f))
+				[
+					SAssignNew(PaintTile, SBox)
+					.Visibility_Lambda([this]() { const UAtlasSubsystem* Atlas = Sub(); return Atlas && Atlas->CanBuildBelts() ? EVisibility::Visible : EVisibility::Collapsed; })
+					[
+						MakeModeTile(TEXT("Paint"), TEXT("Alt + C"),
+							[this]() { const UAtlasSubsystem* Atlas = Sub(); return Atlas && Atlas->IsPainting(View); },
+							[this]() { if (UAtlasSubsystem* Atlas = Sub()) { Atlas->SetPainting(View, !Atlas->IsPainting(View)); } })
 					]
 				]
 				+ SHorizontalBox::Slot().AutoWidth()
@@ -860,17 +871,26 @@ public:
 				+ SHorizontalBox::Slot().AutoWidth()
 				[
 					SNew(SBox)
+					.Visibility_Lambda([this]() { const UAtlasSubsystem* Atlas = Sub(); return Atlas && Atlas->IsPainting(View) ? EVisibility::HitTestInvisible : EVisibility::Collapsed; })
+					[
+						MakeKeyHints({
+							{ TEXT("Pick / Filter Out"), TEXT("LMB") },
+							{ TEXT("Pick Box"), TEXT("Drag LMB") },
+							{ TEXT("Unpick Box"), TEXT("Shift + Drag LMB") },
+							{ TEXT("Pan"), TEXT("Space + Drag LMB") },
+							{ TEXT("Clear"), TEXT("RMB") },
+							{ TEXT("Stop"), TEXT("Esc / Alt + C") },
+						})
+					]
+				]
+				+ SHorizontalBox::Slot().AutoWidth()
+				[
+					SNew(SBox)
 					.Visibility_Lambda([this]() { const UAtlasSubsystem* Atlas = Sub(); return Atlas && Atlas->IsConnecting(View) ? EVisibility::HitTestInvisible : EVisibility::Collapsed; })
 					[
 						MakeKeyHints({
-							{ TEXT("Pick"), TEXT("LMB") },
-							{ TEXT("Pick Box"), TEXT("Drag LMB / RMB") },
-							{ TEXT("Unpick Box"), TEXT("Shift + Drag LMB") },
-							{ TEXT("Pan"), TEXT("Space + Drag LMB") },
-							{ TEXT("Connect"), TEXT("Enter") },
-							{ TEXT("Clear"), TEXT("RMB") },
-							{ TEXT("Back to Wiring"), TEXT("Esc") },
-							{ TEXT("Stop"), TEXT("Alt + W") },
+							{ TEXT("Connect All in Box"), TEXT("Release RMB") },
+							{ TEXT("Cancel"), TEXT("Esc") },
 						})
 					]
 				]
@@ -890,6 +910,14 @@ public:
 			.Padding(TAttribute<FMargin>::CreateLambda([this]() { return FMargin(0.f, 0.f, 0.f, (View == EView::Game ? HintInset + 106.f : 12.f) + 70.f); }))
 			[
 				MakeRecipePanel()
+			]
+			// The same spot in paint mode, once buildings are picked; see MakePaintPanel.
+			+ SOverlay::Slot()
+			.HAlign(HAlign_Center)
+			.VAlign(VAlign_Bottom)
+			.Padding(TAttribute<FMargin>::CreateLambda([this]() { return FMargin(0.f, 0.f, 0.f, (View == EView::Game ? HintInset + 106.f : 12.f) + 70.f); }))
+			[
+				MakePaintPanel()
 			]
 			// Placed over the selected building each frame; see PlaceSelectionPanel.
 			+ SOverlay::Slot()
@@ -1022,6 +1050,24 @@ public:
 			}
 			return true;
 		}
+		// Alt+V reverses the run the selected belt or lift is on.
+		if (Key == EKeys::V && Event.IsAltDown() && !Event.IsControlDown() && !Event.IsShiftDown())
+		{
+			if (!Event.IsRepeat() && Atlas->IsSelectedConveyor())
+			{
+				Atlas->ReverseSelected(true);
+				return true;
+			}
+		}
+		// Alt+C toggles paint mode: pick buildings as in dismantle mode, then choose a color or pattern for all of them.
+		if (Key == EKeys::C && Event.IsAltDown() && !Event.IsControlDown() && !Event.IsShiftDown())
+		{
+			if (!Event.IsRepeat())
+			{
+				Atlas->SetPainting(View, !Atlas->IsPainting(View));
+			}
+			return true;
+		}
 		if (Atlas->IsPicking(View))
 		{
 			if ((Key == EKeys::Enter || Key == EKeys::Virtual_Accept) && !Event.IsRepeat() && Atlas->IsDismantling(View))
@@ -1029,15 +1075,12 @@ public:
 				Atlas->DismantlePicked();
 				return true;
 			}
-			// Connect mode (a right drag in wire mode): Enter wires the pick onto one power circuit, then goes back to
-			// wiring once it is built. A failed connect keeps the pick so it can be fixed.
-			if ((Key == EKeys::Enter || Key == EKeys::Virtual_Accept) && !Event.IsRepeat() && Atlas->IsConnecting(View))
+			// Connect mode only lasts while a right drag in wire mode boxes buildings: Esc cancels the box, builds
+			// nothing and goes back to wiring.
+			if (Key == EKeys::Escape && Atlas->IsConnecting(View))
 			{
-				Atlas->ConnectPicked();
-				if (Atlas->IsConnecting(View) && Atlas->GetDismantle().Targets.IsEmpty())
-				{
-					Atlas->SetWiring(View, true);
-				}
+				Atlas->CancelDismantleBox();
+				Atlas->SetWiring(View, true);
 				return true;
 			}
 			if (Key == EKeys::Escape)
@@ -1048,15 +1091,7 @@ public:
 				}
 				else if (!Atlas->ClearDismantle())
 				{
-					// Connect mode came from wire mode, so it goes back there.
-					if (Atlas->IsConnecting(View))
-					{
-						Atlas->SetWiring(View, true);
-					}
-					else
-					{
-						Atlas->SetDismantling(View, false);
-					}
+					Atlas->SetDismantling(View, false);
 				}
 				return true;
 			}
@@ -1632,6 +1667,24 @@ public:
 		return Atlas && Atlas->StartConnectBox(View, PressMetres);
 	}
 
+	/**
+	 * The connect box ended: with bBuild, the power lines its pick plans are built. Either way it goes back to wire
+	 * mode, so a right drag is just the many-at-once way of wiring rather than a mode of its own.
+	 */
+	void OnMapConnectBoxEnd(bool bBuild)
+	{
+		UAtlasSubsystem* Atlas = Sub();
+		if (!Atlas || !Atlas->IsConnecting(View))
+		{
+			return;
+		}
+		if (bBuild && !Atlas->GetDismantle().Targets.IsEmpty())
+		{
+			Atlas->ConnectPicked();
+		}
+		Atlas->SetWiring(View, true);
+	}
+
 	/** The Place tile and Alt+Q: on with the picker open when nothing is in hand yet, or off. */
 	void TogglePlacing()
 	{
@@ -1853,6 +1906,316 @@ public:
 		}
 	}
 
+	/** Paint mode with buildings picked: what kinds are in the pick, and the colors and patterns they can take. */
+	bool HasPaintPanel() const
+	{
+		const UAtlasSubsystem* Atlas = Sub();
+		return Atlas && Atlas->IsPainting(View) && !Atlas->GetDismantle().Targets.IsEmpty();
+	}
+
+	const FPaintPick* PaintPick() const
+	{
+		const UAtlasSubsystem* Atlas = Sub();
+		return Atlas ? &Atlas->GetDismantle().Paint : nullptr;
+	}
+
+	TSharedRef<SWidget> MakePaintPanel()
+	{
+		const FAtlasStyle& Style = FAtlasStyle::Get();
+		const auto Heading = [&Style](const TCHAR* Text) { return MakeLabel(Text, Style.FontSmall, TextDim); };
+		const auto SlotButton = [this, &Style](const TCHAR* Label, bool bSecondary)
+		{
+			return SNew(SAtlasButton)
+				.ButtonStyle(&Style.Tinted)
+				.IsFocusable(false)
+				.ButtonColorAndOpacity_Lambda([this, bSecondary]() { return FSlateColor(bPaintEditSecondary == bSecondary ? Accent : RowColor); })
+				.ContentPadding(FMargin(5.f, 3.f))
+				.OnClicked_Lambda([this, bSecondary]() { bPaintEditSecondary = bSecondary; return FReply::Handled(); })
+				[
+					SNew(SHorizontalBox)
+					+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(FMargin(0.f, 0.f, 5.f, 0.f))
+					[
+						SNew(SBox).WidthOverride(12.f).HeightOverride(12.f)
+						[
+							SNew(SImage).Image(&Style.White)
+							.ColorAndOpacity_Lambda([this, bSecondary]() { return FSlateColor(bSecondary ? PaintSecondary : PaintPrimary); })
+						]
+					]
+					+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center)
+					[
+						MakeLabel(Label, Style.Font, TextMain)
+					]
+				];
+		};
+
+		return SAssignNew(PaintPanel, SAtlasPanelBorder)
+			.BorderImage(&Style.Body)
+			.Padding(FMargin(8.f, 6.f))
+			.Visibility_Lambda([this]() { return HasPaintPanel() ? EVisibility::Visible : EVisibility::Collapsed; })
+			[
+				SNew(SBox)
+				.WidthOverride(360.f)
+				[
+					SNew(SVerticalBox)
+					+ SVerticalBox::Slot().AutoHeight().Padding(FMargin(0.f, 0.f, 0.f, 4.f))
+					[
+						SNew(STextBlock).Font(Style.FontBold).ColorAndOpacity(FSlateColor(TextMain))
+						.Text_Lambda([this]()
+						{
+							const FPaintPick* Paint = PaintPick();
+							const int32 Count = Paint ? Paint->Painted : 0;
+							return FText::FromString(FString::Printf(TEXT("Paint %d building%s"), Count, Count == 1 ? TEXT("") : TEXT("s")));
+						})
+					]
+					// The kinds in the pick: a click filters every one of that kind out, or back in.
+					+ SVerticalBox::Slot().AutoHeight().Padding(FMargin(0.f, 0.f, 0.f, 3.f))
+					[
+						Heading(TEXT("In the pick (click a kind, or a building on the map, to filter it out or in)"))
+					]
+					+ SVerticalBox::Slot().AutoHeight().MaxHeight(96.f)
+					[
+						SNew(SScrollBox)
+						.Style(&Style.Scroll)
+						.ScrollBarStyle(&Style.ScrollBar)
+						+ SScrollBox::Slot()
+						[
+							SAssignNew(PaintKindList, SWrapBox).UseAllottedSize(true)
+						]
+					]
+					+ SVerticalBox::Slot().AutoHeight().Padding(FMargin(0.f, 6.f, 0.f, 0.f))
+					[
+						SNew(SVerticalBox)
+						.IsEnabled_Lambda([this]() { const FPaintPick* Paint = PaintPick(); return Paint && Paint->Painted > 0; })
+						+ SVerticalBox::Slot().AutoHeight()
+						[
+							SNew(SVerticalBox)
+							.Visibility_Lambda([this]()
+							{
+								const FPaintPick* Paint = PaintPick();
+								return Paint && (!Paint->Options.Swatches.IsEmpty() || Paint->Options.CustomSwatch) ? EVisibility::Visible : EVisibility::Collapsed;
+							})
+							+ SVerticalBox::Slot().AutoHeight().Padding(FMargin(0.f, 0.f, 0.f, 3.f))[Heading(TEXT("Color"))]
+							+ SVerticalBox::Slot().AutoHeight()[SAssignNew(PaintSwatchList, SWrapBox).UseAllottedSize(true)]
+						]
+						// The custom color, drafted here and applied to the whole pick only on Apply.
+						+ SVerticalBox::Slot().AutoHeight().Padding(FMargin(0.f, 4.f, 0.f, 0.f))
+						[
+							SNew(SVerticalBox)
+							.Visibility_Lambda([this]() { return bPaintCustomOpen ? EVisibility::Visible : EVisibility::Collapsed; })
+							+ SVerticalBox::Slot().AutoHeight()
+							[
+								SNew(SHorizontalBox)
+								+ SHorizontalBox::Slot().AutoWidth()[SlotButton(TEXT("Primary"), false)]
+								+ SHorizontalBox::Slot().AutoWidth().Padding(FMargin(4.f, 0.f, 0.f, 0.f))[SlotButton(TEXT("Secondary"), true)]
+								+ SHorizontalBox::Slot().FillWidth(1.f).HAlign(HAlign_Right).VAlign(VAlign_Center)
+								[
+									SNew(SBorder)
+									.BorderImage(&Style.White)
+									.BorderBackgroundColor(FSlateColor(RowColor))
+									.Padding(FMargin(5.f, 3.f))
+									[
+										SNew(SBox).WidthOverride(66.f)
+										[
+											SNew(SHorizontalBox)
+											+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center)[MakeLabel(TEXT("#"), Style.Font, TextDim)]
+											+ SHorizontalBox::Slot().FillWidth(1.f).VAlign(VAlign_Center)
+											[
+												SNew(SEditableText)
+												.Style(&Style.TextInput)
+												.SelectAllTextWhenFocused(true)
+												.ClearKeyboardFocusOnCommit(true)
+												.ToolTip(MakeTip(FText::FromString(TEXT("Hex color, like FF8800."))))
+												.Text_Lambda([this]() { return FText::FromString(ToHex(bPaintEditSecondary ? PaintSecondary : PaintPrimary)); })
+												.OnTextCommitted_Lambda([this](const FText& Text, ETextCommit::Type Commit)
+												{
+													FLinearColor Parsed;
+													if (Commit != ETextCommit::OnCleared && FromHex(Text.ToString(), Parsed))
+													{
+														(bPaintEditSecondary ? PaintSecondary : PaintPrimary) = Parsed;
+													}
+												})
+											]
+										]
+									]
+								]
+							]
+							+ SVerticalBox::Slot().AutoHeight().Padding(FMargin(0.f, 6.f, 0.f, 0.f))
+							[
+								SNew(SAtlasColorField)
+								.Color_Lambda([this]() { return bPaintEditSecondary ? PaintSecondary : PaintPrimary; })
+								.OnChanged_Lambda([this](FLinearColor Color) { (bPaintEditSecondary ? PaintSecondary : PaintPrimary) = Color; })
+							]
+							+ SVerticalBox::Slot().AutoHeight().Padding(FMargin(0.f, 6.f, 0.f, 0.f))
+							[
+								SNew(SVerticalBox)
+								.Visibility_Lambda([this]() { const FPaintPick* Paint = PaintPick(); return Paint && !Paint->Options.Finishes.IsEmpty() ? EVisibility::Visible : EVisibility::Collapsed; })
+								+ SVerticalBox::Slot().AutoHeight().Padding(FMargin(0.f, 0.f, 0.f, 3.f))[Heading(TEXT("Finish"))]
+								+ SVerticalBox::Slot().AutoHeight()[SAssignNew(PaintFinishList, SWrapBox).UseAllottedSize(true)]
+							]
+							+ SVerticalBox::Slot().AutoHeight().Padding(FMargin(0.f, 4.f, 0.f, 0.f))
+							[
+								MakeTextButton(FText::FromString(TEXT("Apply custom color to all")), []() { return false; },
+									[this]() { if (UAtlasSubsystem* Atlas = Sub()) { Atlas->SetPickedCustomColor(PaintPrimary, PaintSecondary, PaintFinish); } })
+							]
+						]
+						+ SVerticalBox::Slot().AutoHeight().Padding(FMargin(0.f, 8.f, 0.f, 0.f))
+						[
+							SNew(SVerticalBox)
+							.Visibility_Lambda([this]() { const FPaintPick* Paint = PaintPick(); return Paint && !Paint->Options.Patterns.IsEmpty() ? EVisibility::Visible : EVisibility::Collapsed; })
+							+ SVerticalBox::Slot().AutoHeight().Padding(FMargin(0.f, 0.f, 0.f, 3.f))
+							[
+								SNew(SHorizontalBox)
+								+ SHorizontalBox::Slot().FillWidth(1.f).VAlign(VAlign_Center)[Heading(TEXT("Pattern"))]
+								+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center)
+								[
+									SNew(SBox).WidthOverride(70.f)
+									[
+										MakeTextButton(FText::FromString(TEXT("Rotate")), []() { return false; },
+											[]() { if (Sub()) { Sub()->RotatePickedPattern(); } })
+									]
+								]
+							]
+							+ SVerticalBox::Slot().AutoHeight()[SAssignNew(PaintPatternList, SWrapBox).UseAllottedSize(true)]
+						]
+					]
+					+ SVerticalBox::Slot().AutoHeight().Padding(FMargin(0.f, 6.f, 0.f, 0.f))
+					[
+						SNew(STextBlock).Font(Style.FontSmall).ColorAndOpacity(FSlateColor(TextDim)).AutoWrapText(true)
+						.Text(FText::FromString(TEXT("Each building takes what it can: one that has no use for a color or pattern keeps its own. Patterns and finishes cost what the paint gun charges.")))
+					]
+				]
+			];
+	}
+
+	/** Called when the paint pick changes: the kinds, and what they take between them. */
+	void FillPaintPanel(const UAtlasSubsystem& Atlas)
+	{
+		if (!PaintKindList || !PaintSwatchList || !PaintPatternList || !PaintFinishList)
+		{
+			return;
+		}
+		const FAtlasStyle& Style = FAtlasStyle::Get();
+		const FPaintPick& Paint = Atlas.GetDismantle().Paint;
+		PaintKindList->ClearChildren();
+		PaintSwatchList->ClearChildren();
+		PaintPatternList->ClearChildren();
+		PaintFinishList->ClearChildren();
+		PaintBrushes.Reset();
+
+		for (const FPaintKind& Kind : Paint.Kinds)
+		{
+			UClass* Class = Kind.Class;
+			const bool bAllOut = Kind.Excluded >= Kind.Count;
+			const FString Label = Kind.Excluded > 0 && !bAllOut
+				? FString::Printf(TEXT("%d of %d  %s"), Kind.Count - Kind.Excluded, Kind.Count, *Kind.Name.ToString())
+				: FString::Printf(TEXT("%d  %s"), Kind.Count, *Kind.Name.ToString());
+			PaintKindList->AddSlot()
+			[
+				SNew(SBox).Padding(FMargin(0.f, 0.f, 4.f, 4.f))
+				[
+					SNew(SAtlasButton)
+					.ButtonStyle(&Style.Tinted)
+					.IsFocusable(false)
+					.ButtonColorAndOpacity(FSlateColor(bAllOut ? RowColor : Accent.CopyWithNewOpacity(0.35f)))
+					.ContentPadding(FMargin(6.f, 2.f))
+					.ToolTip(MakeTip(FText::FromString(bAllOut
+						? FString::Printf(TEXT("Paint the picked %s again."), *Kind.Name.ToString())
+						: FString::Printf(TEXT("Leave the picked %s as they are."), *Kind.Name.ToString()))))
+					.OnClicked_Lambda([Class]() { if (Sub()) { Sub()->TogglePaintKind(Class); } return FReply::Handled(); })
+					[
+						MakeLabel(FText::FromString(Label), Style.FontSmall, bAllOut ? TextDim : TextMain)
+					]
+				]
+			];
+		}
+
+		const auto IsSwatch = [](UClass* Desc)
+		{
+			const FPaintPick* Now = Sub() ? &Sub()->GetDismantle().Paint : nullptr;
+			return Now && !Now->bSwatchMixed && !Now->bCustom && Now->Swatch == Desc;
+		};
+		for (const FCustomizeOption& Option : Paint.Options.Swatches)
+		{
+			UClass* Desc = Option.Desc;
+			PaintSwatchList->AddSlot()
+			[
+				MakeChoice(Option.Name, [IsSwatch, Desc]() { return IsSwatch(Desc); },
+					[this, Desc]() { bPaintCustomOpen = false; if (Sub()) { Sub()->SetPickedSwatch(Desc); } },
+					SNew(SBox).WidthOverride(22.f).HeightOverride(22.f)
+					[
+						SNew(SVerticalBox)
+						+ SVerticalBox::Slot().FillHeight(3.f)[SNew(SImage).Image(&Style.White).ColorAndOpacity(FSlateColor(Option.Primary))]
+						+ SVerticalBox::Slot().FillHeight(1.f)[SNew(SImage).Image(&Style.White).ColorAndOpacity(FSlateColor(Option.Secondary))]
+					])
+			];
+		}
+		if (Paint.Options.CustomSwatch)
+		{
+			PaintSwatchList->AddSlot()
+			[
+				MakeChoice(FText::FromString(TEXT("Custom color")),
+					[this]() { const FPaintPick* Now = PaintPick(); return bPaintCustomOpen || (Now && Now->bCustom); },
+					[this]()
+					{
+						bPaintCustomOpen = !bPaintCustomOpen;
+						// The draft starts from the pick's own custom colors when they all share them.
+						if (const FPaintPick* Now = PaintPick(); bPaintCustomOpen && Now && Now->bCustom)
+						{
+							PaintPrimary = Now->CustomPrimary;
+							PaintSecondary = Now->CustomSecondary;
+							PaintFinish = Now->Finish;
+						}
+					},
+					SNew(SBox).WidthOverride(22.f).HeightOverride(22.f)[SNew(SAtlasHueChip)])
+			];
+		}
+		for (const FCustomizeOption& Option : Paint.Options.Finishes)
+		{
+			UClass* Desc = Option.Desc;
+			PaintFinishList->AddSlot()
+			[
+				SNew(SBox).Padding(FMargin(0.f, 0.f, 4.f, 4.f)).MinDesiredWidth(64.f)
+				[
+					MakeTextButton(Option.Name, [this, Desc]() { return PaintFinish == Desc; },
+						[this, Desc]() { PaintFinish = PaintFinish == Desc ? nullptr : Desc; })
+				]
+			];
+		}
+
+		const auto IconOf = [this](UTexture2D* Icon) -> const FSlateBrush*
+		{
+			const TSharedRef<FSlateBrush> Brush = MakeShared<FSlateBrush>();
+			Brush->SetResourceObject(Icon);
+			Brush->ImageSize = FVector2D(30.0, 30.0);
+			Brush->DrawAs = ESlateBrushDrawType::Image;
+			PaintBrushes.Add(Brush);
+			return &Brush.Get();
+		};
+		for (int32 i = 0; i < Paint.Options.Patterns.Num(); i++)
+		{
+			const FCustomizeOption& Option = Paint.Options.Patterns[i];
+			UClass* Desc = Option.Desc;
+			const bool bNone = i == 0; // "None", which the state reports as no pattern at all
+			const TSharedRef<SWidget> Face = Option.Icon
+				? StaticCastSharedRef<SWidget>(SNew(SImage).Image(IconOf(Option.Icon)))
+				: StaticCastSharedRef<SWidget>(SNew(SBox).WidthOverride(30.f).HeightOverride(30.f).HAlign(HAlign_Center).VAlign(VAlign_Center)
+					[
+						MakeLabel(Option.Name, Style.FontSmall, TextMain)
+					]);
+			PaintPatternList->AddSlot()
+			[
+				MakeChoice(Option.Name,
+					[Desc, bNone]()
+					{
+						const FPaintPick* Now = Sub() ? &Sub()->GetDismantle().Paint : nullptr;
+						return Now && !Now->bPatternMixed && (bNone ? Now->Pattern == nullptr : Now->Pattern == Desc);
+					},
+					[Desc]() { if (Sub()) { Sub()->SetPickedPattern(Desc); } },
+					SNew(SBox).WidthOverride(30.f).HeightOverride(30.f)[Face])
+			];
+		}
+	}
+
 	TSharedRef<SWidget> MakePlacePicker()
 	{
 		const FAtlasStyle& Style = FAtlasStyle::Get();
@@ -2010,6 +2373,8 @@ public:
 			|| (DismantleTile.IsValid() && Atlas->CanDismantleOrWire() && DismantleTile->GetTickSpaceGeometry().IsUnderLocation(Cursor))
 			|| (RecipeTile.IsValid() && Atlas->CanBuildBelts() && RecipeTile->GetTickSpaceGeometry().IsUnderLocation(Cursor))
 			|| (RecipePanel.IsValid() && HasRecipePanel() && RecipePanel->GetTickSpaceGeometry().IsUnderLocation(Cursor))
+			|| (PaintTile.IsValid() && Atlas->CanBuildBelts() && PaintTile->GetTickSpaceGeometry().IsUnderLocation(Cursor))
+			|| (PaintPanel.IsValid() && HasPaintPanel() && PaintPanel->GetTickSpaceGeometry().IsUnderLocation(Cursor))
 			|| (PlacePicker.IsValid() && bPlacePicker && Atlas->IsPlacing(View) && PlacePicker->GetTickSpaceGeometry().IsUnderLocation(Cursor));
 		Atlas->SetPointerOverPanel(bOverPanel, View);
 		SyncHeightSlider(*Atlas);
@@ -2017,6 +2382,15 @@ public:
 		{
 			BuiltRecipeGroupsVersion = Atlas->GetRecipeGroupsVersion();
 			FillRecipePanel();
+		}
+		if (BuiltPaintVersion != Atlas->GetPaintVersion())
+		{
+			BuiltPaintVersion = Atlas->GetPaintVersion();
+			FillPaintPanel(*Atlas);
+		}
+		if (!HasPaintPanel())
+		{
+			bPaintCustomOpen = false;
 		}
 		if (bPlacePicker && !Atlas->IsPlacing(View))
 		{
@@ -2210,9 +2584,32 @@ public:
 		const bool bRecipe = Atlas->IsChangingRecipes(View);
 		const bool bHovered = Atlas->GetHover().bValid && !Atlas->GetHover().bMarker && Atlas->GetHoverView() == View && !Atlas->GetHoverName().IsEmpty();
 		const bool bPower = Atlas->IsConnecting(View);
+		const bool bPaint = Atlas->IsPainting(View);
 		const FString Title = bHovered && !Tool.bBoxing ? Atlas->GetHoverName().ToString()
-			: FString(bRecipe ? TEXT("Change Recipes") : bPower ? TEXT("Connect Power") : TEXT("Dismantle"));
+			: FString(bRecipe ? TEXT("Change Recipes") : bPower ? TEXT("Connect Power") : bPaint ? TEXT("Paint") : TEXT("Dismantle"));
 		TArray<TPair<FString, FLinearColor>> Lines;
+		if (bPaint)
+		{
+			const FPaintPick& Paint = Tool.Paint;
+			if (Tool.Shown().IsEmpty())
+			{
+				Lines.Add({ FString(Tool.bBoxing ? TEXT("Nothing that takes paint in the box") : TEXT("Click buildings or drag a box to pick them")), TextDim });
+			}
+			else if (Tool.bPreview)
+			{
+				Lines.Add({ FString::Printf(TEXT("%d picked%s"), Tool.Shown().Num(), Tool.ShownCapped() ? TEXT(" (the most one pick holds)") : TEXT("")), TextMain });
+			}
+			else
+			{
+				const int32 Out = Tool.Targets.Num() - Paint.Painted;
+				Lines.Add({ Out > 0 ? FString::Printf(TEXT("%d to paint, %d filtered out"), Paint.Painted, Out)
+					: FString::Printf(TEXT("%d to paint"), Paint.Painted), TextMain });
+				Lines.Append(Tool.CountLines);
+				Lines.Add({ FString(TEXT("LMB a highlighted building  filter it out / in")), TextDim });
+				Lines.Add({ FString(TEXT("Choose a color or pattern below     RMB  clear     Esc  stop")), TextDim });
+			}
+			return PaintCursorCard(AllottedGeometry, OutDrawElements, Layer, Title, Lines, Accent);
+		}
 		if (bPower)
 		{
 			const FPowerPlan& Plan = Tool.Power;
@@ -2220,12 +2617,12 @@ public:
 			bool bBad = false;
 			if (Tool.Shown().IsEmpty())
 			{
-				Lines.Add({ FString(Tool.bBoxing ? TEXT("Nothing with a power connection in the box") : TEXT("Click buildings or drag a box to pick them")), TextDim });
+				Lines.Add({ FString(TEXT("Nothing with a power connection in the box")), TextDim });
 			}
 			else if (Tool.bPreview)
 			{
 				Lines.Add({ FString::Printf(TEXT("%d picked%s"), Tool.Shown().Num(), Tool.ShownCapped() ? TEXT(" (the most one pick holds)") : TEXT("")), TextMain });
-				Lines.Add({ FString(TEXT("Let go to plan the wiring")), TextDim });
+				Lines.Add({ FString(TEXT("Let go to connect them     Esc  cancel")), TextDim });
 			}
 			else
 			{
@@ -2870,7 +3267,7 @@ private:
 			}
 			return Row;
 		};
-		const auto CanEdit = [this]() { return State.bValid && State.bAuthority && State.bCanChangeClock && State.Max > State.Min; };
+		const auto CanEdit = [this]() { return State.bValid && State.bCanAdjust && State.bCanChangeClock && State.Max > State.Min; };
 
 		return SAssignNew(SelectionPanel, SAtlasPanelBorder)
 			.BorderImage(&Style.Body)
@@ -3024,7 +3421,7 @@ private:
 						+ SVerticalBox::Slot().AutoHeight().Padding(FMargin(0.f, 6.f, 0.f, 0.f))
 						[
 							SNew(SHorizontalBox)
-							.IsEnabled_Lambda([this]() { return State.bValid && State.bAuthority; })
+							.IsEnabled_Lambda([this]() { return State.bValid && State.bCanAdjust; })
 							+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(FMargin(2.f, 0.f, 8.f, 0.f))
 							[
 								MakeToggle([this]() { return State.bPaused; },
@@ -3042,13 +3439,13 @@ private:
 							.Padding(FMargin(0.f, 6.f, 0.f, 0.f))
 							.Visibility_Lambda([this]()
 							{
-								return State.bValid && (!State.bAuthority || !State.bCanChangeClock) ? EVisibility::Visible : EVisibility::Collapsed;
+								return State.bValid && (!State.bCanAdjust || !State.bCanChangeClock) ? EVisibility::Visible : EVisibility::Collapsed;
 							})
 							[
 								SNew(STextBlock).Font(Style.FontSmall).ColorAndOpacity(FSlateColor(TextDim)).AutoWrapText(true)
 								.Text_Lambda([this]()
 								{
-									return FText::FromString(!State.bAuthority
+									return FText::FromString(!State.bCanAdjust
 										? TEXT("Only the host can change buildings.")
 										: TEXT("This building has no clock speed."));
 								})
@@ -3058,6 +3455,10 @@ private:
 					+ SVerticalBox::Slot().AutoHeight().Padding(FMargin(10.f, 8.f, 10.f, 2.f))
 					[
 						MakeUpgradeSection()
+					]
+					+ SVerticalBox::Slot().AutoHeight().Padding(FMargin(10.f, 8.f, 10.f, 2.f))
+					[
+						MakeReverseSection()
 					]
 					+ SVerticalBox::Slot().AutoHeight().Padding(FMargin(10.f, 8.f, 10.f, 2.f))
 					[
@@ -3156,6 +3557,100 @@ private:
 					SNew(SImage).Image(&Style.White).ColorAndOpacity(FSlateColor(RowColor))
 				]
 			];
+	}
+
+	/** For a belt or lift: turn the flow round, on this one or on the whole run it is part of. */
+	TSharedRef<SWidget> MakeReverseSection()
+	{
+		const FAtlasStyle& Style = FAtlasStyle::Get();
+		return SNew(SVerticalBox)
+			.Visibility_Lambda([this]() { return State.bValid && Sub() && Sub()->IsSelectedConveyor() ? EVisibility::Visible : EVisibility::Collapsed; })
+			.IsEnabled_Lambda([]() { return Sub() && Sub()->CanDismantleOrWire() && !Sub()->GetUpgrade().bRunning; })
+			+ SVerticalBox::Slot().AutoHeight()
+			[
+				SNew(SHorizontalBox)
+				+ SHorizontalBox::Slot().FillWidth(1.f).VAlign(VAlign_Center)
+				[
+					MakeLabel(TEXT("Flow"), Style.FontBold, TextMain)
+				]
+				+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(FMargin(0.f, 0.f, 4.f, 0.f))
+				[
+					SNew(SBox).WidthOverride(70.f)
+					.ToolTip(MakeTip(FText::FromString(TEXT("Rebuild just this belt or lift running the other way. Its ends come off whatever they were on."))))
+					[
+						MakeTextButton(FText::FromString(TEXT("Reverse")), []() { return false; },
+							[]() { if (Sub()) { Sub()->ReverseSelected(false); } })
+					]
+				]
+				+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center)
+				[
+					SNew(SBox).WidthOverride(90.f)
+					.ToolTip(MakeTip(FText::FromString(TEXT("Rebuild this belt and everything joined to it, belts, lifts, splitters and mergers, running the other way (Alt + V)."))))
+					[
+						MakeTextButton(FText::FromString(TEXT("Reverse run")), []() { return false; },
+							[]() { if (Sub()) { Sub()->ReverseSelected(true); } })
+					]
+				]
+			]
+			+ SVerticalBox::Slot().AutoHeight().Padding(FMargin(0.f, 4.f, 0.f, 0.f))
+			[
+				SNew(STextBlock).Font(Style.FontSmall).ColorAndOpacity(FSlateColor(TextDim)).AutoWrapText(true)
+				.Text_Lambda([]() { return FText::FromString(ReverseSummary()); })
+			]
+			+ SVerticalBox::Slot().AutoHeight().Padding(FMargin(0.f, 8.f, 0.f, 0.f))
+			[
+				SNew(SBox).HeightOverride(1.f)
+				[
+					SNew(SImage).Image(&Style.White).ColorAndOpacity(FSlateColor(RowColor))
+				]
+			];
+	}
+
+	/** "The run is 6 belts, 1 lift and 2 splitters. Splitters become mergers..." */
+	static FString ReverseSummary()
+	{
+		if (!Sub())
+		{
+			return FString();
+		}
+		if (!Sub()->CanDismantleOrWire())
+		{
+			return TEXT("Belts can be reversed in single player, as the host, or by asking the host.");
+		}
+		const UAtlasSubsystem::FReversePreview& Run = Sub()->GetReversePreview();
+		if (Run.bTooLong)
+		{
+			return FString::Printf(TEXT("The run is longer than %d, too long to reverse in one go."), AtlasHost::MaxReverseRun);
+		}
+		TArray<FString> Parts;
+		const auto Count = [&Parts](int32 Number, const TCHAR* One, const TCHAR* Many)
+		{
+			if (Number > 0)
+			{
+				Parts.Add(FString::Printf(TEXT("%d %s"), Number, Number == 1 ? One : Many));
+			}
+		};
+		Count(Run.Belts, TEXT("belt"), TEXT("belts"));
+		Count(Run.Lifts, TEXT("lift"), TEXT("lifts"));
+		Count(Run.Splitters, TEXT("splitter"), TEXT("splitters"));
+		Count(Run.Mergers, TEXT("merger"), TEXT("mergers"));
+		Count(Run.OtherAttachments, TEXT("other attachment"), TEXT("other attachments"));
+		FString Text = TEXT("The run is ");
+		for (int32 Index = 0; Index < Parts.Num(); Index++)
+		{
+			Text += (Index == 0 ? TEXT("") : Index == Parts.Num() - 1 ? TEXT(" and ") : TEXT(", ")) + Parts[Index];
+		}
+		Text += TEXT(".");
+		if (Run.Splitters + Run.Mergers + Run.OtherAttachments > 0)
+		{
+			Text += TEXT(" Splitters become mergers and mergers splitters, for the difference in cost; smart and priority settings are lost.");
+		}
+		Text += TEXT(" Belts and lifts keep their tier and paint at no cost; items on them come to you.");
+		if (Run.Ends > 0)
+		{
+			Text += FString::Printf(TEXT(" %d %s on machines come loose, since those only take items one way."), Run.Ends, Run.Ends == 1 ? TEXT("end") : TEXT("ends"));
+		}
+		return Text;
 	}
 
 	/** "14 belts and 2 lifts, 212 m from here. Ends at the Constructor." */
@@ -3918,7 +4413,8 @@ private:
 				+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center)
 				[
 					SNew(SBox).WidthOverride(70.f)
-					.IsEnabled_Lambda([this]() { return State.bAuthority; })
+					// A client asks the host, as it does for wires and reversing belts.
+					.IsEnabled_Lambda([this]() { return State.bCanAdjust; })
 					[
 						MakeTextButton(FText::FromString(TEXT("Change")), [this]() { return bRecipePicker; },
 							[this]()
@@ -4224,6 +4720,12 @@ private:
 				SNew(STextBlock).Font(Style.FontSmall).ColorAndOpacity(FSlateColor(TextDim)).AutoWrapText(true)
 				.Text(FText::FromString(TEXT("This build of Atlas was made without the realistic imagery.")))
 				.Visibility_Lambda([]() { return Sub() && Sub()->GetSettings().bRealisticTerrain && !Realistic::IsAvailable() ? EVisibility::Visible : EVisibility::Collapsed; })
+			]
+			+ SVerticalBox::Slot().AutoHeight().Padding(FMargin(0.f, 4.f, 0.f, 0.f))
+			[
+				SNew(STextBlock).Font(Style.FontSmall).ColorAndOpacity(FSlateColor(TextDim)).AutoWrapText(true)
+				.Text(FText::FromString(TEXT("The realistic imagery is of the stock map, so this map gets a plain ground. Game map shows the game's own image.")))
+				.Visibility_Lambda([]() { return Sub() && Sub()->GetSettings().bRealisticTerrain && Realistic::IsAvailable() && !bStockMap ? EVisibility::Visible : EVisibility::Collapsed; })
 			]
 			+ SVerticalBox::Slot().AutoHeight().Padding(FMargin(0.f, 10.f, 0.f, 3.f))[Heading(TEXT("Zoom limit"))]
 			+ SVerticalBox::Slot().AutoHeight()
@@ -4673,6 +5175,20 @@ private:
 	TSharedPtr<SBox> PlaceTile;
 	TSharedPtr<SBox> DismantleTile;
 	TSharedPtr<SBox> RecipeTile;
+	TSharedPtr<SBox> PaintTile;
+	TSharedPtr<SWidget> PaintPanel;
+	TSharedPtr<SWrapBox> PaintKindList;
+	TSharedPtr<SWrapBox> PaintSwatchList;
+	TSharedPtr<SWrapBox> PaintPatternList;
+	TSharedPtr<SWrapBox> PaintFinishList;
+	TArray<TSharedRef<FSlateBrush>> PaintBrushes;
+	uint32 BuiltPaintVersion = MAX_uint32;
+	/** Paint mode's custom color draft, linear, applied to the whole pick only on Apply. */
+	bool bPaintCustomOpen = false;
+	bool bPaintEditSecondary = false;
+	FLinearColor PaintPrimary = FLinearColor::White;
+	FLinearColor PaintSecondary = FLinearColor::White;
+	UClass* PaintFinish = nullptr;
 	TSharedPtr<SWidget> RecipePanel;
 	TSharedPtr<SVerticalBox> RecipeGroupList;
 	uint32 BuiltRecipeGroupsVersion = MAX_uint32;
@@ -4768,8 +5284,8 @@ public:
 
 	virtual bool HandleMouseButtonDownEvent(FSlateApplication&, const FPointerEvent& Event) override
 	{
-		// Basic map: every click goes to the game's map as if Atlas weren't there, so it only pans.
-		if (const UAtlasSubsystem* Atlas = Sub(); Atlas && Atlas->IsBasic())
+		// Basic and read-only map: every click goes to the game's map as if Atlas weren't there, so it only pans.
+		if (const UAtlasSubsystem* Atlas = Sub(); Atlas && Atlas->IsReadOnly())
 		{
 			bDown = false;
 			return false;
@@ -4787,7 +5303,7 @@ public:
 			}
 		}
 		// In wire and connect mode a plain right press is held until it is known whether it drags: a drag boxes
-		// buildings to connect onto one circuit, a click lets go of the wire or clears the pick. Press and release
+		// buildings and connects them onto one circuit on release, a click lets go of the wire. Press and release
 		// are both swallowed, so the map neither pans nor opens its marker menu.
 		if (Event.GetEffectingButton() == EKeys::RightMouseButton && !Event.GetModifierKeys().AnyModifiersDown())
 		{
@@ -4921,10 +5437,15 @@ public:
 				{
 					Atlas->ReleaseDismantle(Atlas->GetDismantle().View);
 				}
+				// Letting go builds the box's wiring and goes back to wiring.
+				if (const TSharedPtr<SAtlasHud> Pinned = Hud.Pin())
+				{
+					Pinned->OnMapConnectBoxEnd(true);
+				}
 			}
 			else if (const TSharedPtr<SAtlasHud> Pinned = Hud.Pin())
 			{
-				// A press that stayed put: lets go of the wire, or clears the pick.
+				// A press that stayed put: lets go of the wire.
 				Pinned->OnMapWireDrop(ConnectPressAt);
 			}
 			return true;
@@ -5033,10 +5554,14 @@ public:
 			const TSharedPtr<SAtlasHud> Pinned = Hud.Pin();
 			if (!Atlas || !Pinned || !Event.IsMouseButtonDown(EKeys::RightMouseButton) || (bConnectBoxing && !Atlas->GetDismantle().bPressed))
 			{
-				// Cancelled, or the release went somewhere this didn't see.
+				// Cancelled, or the release went somewhere this didn't see: back to wiring, nothing built.
 				if (Atlas && bConnectBoxing)
 				{
 					Atlas->CancelDismantleBox();
+				}
+				if (Pinned && bConnectBoxing)
+				{
+					Pinned->OnMapConnectBoxEnd(false);
 				}
 				bConnectPress = false;
 				bConnectBoxing = false;
@@ -5044,7 +5569,7 @@ public:
 			}
 			if (!bConnectBoxing && FVector2f::Distance(FVector2f(Event.GetScreenSpacePosition()), ConnectPressAt) >= 5.f)
 			{
-				// Switches wire mode to connect mode, so the box picks buildings to join onto one circuit.
+				// Switches to connect mode for as long as the drag lasts, so the box picks buildings to join onto one circuit.
 				bConnectBoxing = Pinned->OnMapConnectBoxStart(ConnectPressMetres);
 				if (!bConnectBoxing)
 				{
@@ -5126,9 +5651,9 @@ public:
 			return false;
 		}
 		UAtlasSubsystem* Atlas = Sub();
-		if (Atlas && Atlas->IsBasic())
+		if (Atlas && Atlas->IsReadOnly())
 		{
-			return false; // Basic map: no tool keys
+			return false; // Basic and read-only map: no tool keys
 		}
 		if (!bPortPress || !Atlas || !Atlas->IsBeltPressed())
 		{

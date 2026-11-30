@@ -88,10 +88,14 @@ UAtlasModConfig::UAtlasModConfig(const FObjectInitializer& ObjectInitializer)
 
 	const Atlas::FSettings Defaults;
 
-	UCP_Section* Basic = AddSection(Root, TEXT("Basic"), TEXT("Basic map"));
+	// The section keeps its "Basic" key so saved settings carry over.
+	UCP_Section* Basic = AddSection(Root, TEXT("Basic"), TEXT("Basic and read-only map"));
 	AddBool(Basic, TEXT("Enabled"), TEXT("Basic map"),
 		TEXT("Just the buildings. Turns off the hover label and highlight, recipe icons, status lights, ports, collectibles, resources and hazards, and clicking, copying, building and the tools on the map. The Atlas panel opens minimized. Zooming, panning and the panel still work, and your other settings come back when this is off."),
 		Defaults.bBasic);
+	AddBool(Basic, TEXT("ReadOnly"), TEXT("Read-only map"),
+		TEXT("The map only shows: no clicking, copying, building, dismantling or tools, and no ports. The hover label and highlight, recipe icons, status lights, collectibles and resources keep their own settings below. Zooming, panning and the Atlas panel still work."),
+		Defaults.bReadOnly);
 
 	UCP_Section* Hover = AddSection(Root, TEXT("Hover"), TEXT("Hover"));
 	AddBool(Hover, TEXT("Label"), TEXT("Show building label"),
@@ -155,6 +159,7 @@ bool UAtlasModConfig::Read(const UObject* WorldContext, Atlas::FSettings& Settin
 
 	const UConfigPropertySection* Basic = Cast<UConfigPropertySection>(Root->SectionProperties.FindRef(TEXT("Basic")));
 	ReadBool(Basic, TEXT("Enabled"), Settings.bBasic);
+	ReadBool(Basic, TEXT("ReadOnly"), Settings.bReadOnly);
 
 	const UConfigPropertySection* Hover = Cast<UConfigPropertySection>(Root->SectionProperties.FindRef(TEXT("Hover")));
 	ReadBool(Hover, TEXT("Label"), Settings.bHoverLabel);

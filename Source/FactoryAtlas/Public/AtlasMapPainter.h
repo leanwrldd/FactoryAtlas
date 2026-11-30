@@ -42,8 +42,9 @@ public:
 	void SetMinimal(bool bInMinimal) { bMinimal = bInMinimal; }
 
 	/**
-	 * Minimal mode only: draw nothing whose height (a building's middle) is above Metres, and show everything below
-	 * it, in place of the map's height filter. TNumericLimits<float>::Max() goes back to following the filter.
+	 * Minimal mode only: cut away what is above Metres (a building's middle) and show everything below it, in place
+	 * of the map's height filter. Only what covers something below the cut goes: a building above it with nothing
+	 * underneath, such as a factory up on a cliff, still shows. TNumericLimits<float>::Max() follows the filter again.
 	 */
 	void SetMaxHeight(float Metres) { MaxHeightMetres = Metres; }
 
@@ -102,6 +103,12 @@ private:
 	void UploadChunks(const Atlas::FGrid& Source, const FIntRect& Cells, int64& Budget);
 	int64 DrawChunks(FSlateWindowElementList& OutDrawElements, int32 Layer, const TArray<FSlateVertex>& Vertices, const FIntRect& Cells, bool bSmall,
 		int32 MinSlab, int32 MaxSlab) const;
+	/**
+	 * Minimal mode with a height cut: gathers the buildings of Cells above ZCut whose footprint covers nothing at or
+	 * below it, lowest first, large then small, into UncoveredBuffer. They are drawn with UncutMaterial on top of the
+	 * chunks. Rebuilt only when the cut, the cells in view or one of their versions changes.
+	 */
+	void UpdateUncovered(const Atlas::FGrid& Grid, const FIntRect& Cells, int32 ZCut);
 
 	bool EnsureMaterial(UAtlasSubsystem& Atlas);
 	void UpdateParameters(UAtlasSubsystem& Atlas);
@@ -132,6 +139,12 @@ private:
 
 	TArray<FSlab> Slabs;
 	TArray<FChunk> Chunks;
+	TSharedPtr<ISlateUpdatableInstanceBuffer> UncoveredBuffer;
+	int32 UncoveredLarge = 0;
+	int32 UncoveredSmall = 0;
+	int32 UncoveredZCut = -1;
+	FIntRect UncoveredCells = FIntRect(0, 0, -1, -1);
+	TArray<uint32> UncoveredVersions; // Per cell of UncoveredCells, row by row
 	int64 LastDrawnInstances = 0;
 	float MaxHeightMetres = TNumericLimits<float>::Max();
 	/** Per grid cell: the version last read, and which slabs its records were in then. */
@@ -171,6 +184,10 @@ private:
 	TStrongObjectPtr<UMaterialInstanceDynamic> StatusMaterial;
 	TSharedPtr<FSlateBrush> StatusBrush;
 	FSlateResourceHandle StatusHandle;
+	/** The same material with no upper height limit, for the minimap's uncovered buildings above its cut. */
+	TStrongObjectPtr<UMaterialInstanceDynamic> UncutMaterial;
+	TSharedPtr<FSlateBrush> UncutBrush;
+	FSlateResourceHandle UncutHandle;
 	bool bMaterialFailed = false;
 	bool bMinimal = false;
 	float AppliedLow = -1e30f;
@@ -178,6 +195,7 @@ private:
 	int32 AppliedPaint = -1;
 	int32 AppliedOutlines = -1;
 	float AppliedOpacity = -1.f;
+	float AppliedMapMetres = -1.f;
 
 	double PaintSeconds = 0.0;
 	int32 PaintFrames = 0;

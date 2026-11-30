@@ -836,6 +836,8 @@ void UAtlasSubsystem::BuildWireOnHost(UAtlasRemoteCallObject* Host, AFGWireHolog
 // - Buildings already on the same circuit are one group, so no wire is built that would change nothing.
 // - Each building only looks at its nearest neighbours in reach, and a wire scores a little longer the more diagonal
 //   it runs and a little shorter when it reaches a power pole, so rows chain straight and poles become hubs.
+// - Wires along the pick's long side score much shorter, and wires across it longer the farther they are from one
+//   end, so a grid of machines is wired like a manifold (rows off a spine) and not as an arbitrary maze.
 // - A connection's free slots are respected, and a join that would use up a group's last free slot while other
 //   groups still wait is put off until nothing else is left.
 // The wires are then spawned directly between the two connections, as SmartMCP does, and paid like the build gun's.
@@ -845,6 +847,9 @@ namespace AtlasConnectDetail
 	constexpr double PoleBonus = 0.85;        // A wire to a power pole scores this much of its length
 	constexpr double DiagonalPenalty = 0.1;   // A 45 degree wire scores this much longer than a straight one
 	constexpr double ReachSlackCm = 2000.0;   // Buildings are first compared by their middles, ports can be this far off
+	constexpr double RowBonus = 0.6;          // A wire along a row scores this much of its length, so rows chain first
+	constexpr double SpinePenalty = 1.0;      // A wire across rows scores up to this much longer the farther it is from the spine
+	constexpr double AxisTolerance = 0.25;    // A wire counts as along an axis when it strays at most this much per unit along it
 
 	struct FWirePort
 	{
@@ -871,6 +876,83 @@ namespace AtlasConnectDetail
 		int32 A = 0;
 		int32 B = 0;
 		double Score = 0.0;
+	};
+
+	/**
+	 * The grid the picked buildings stand on, so the plan wires them like a manifold: each row a chain along the
+	 * selection's long side, and the rows joined across at one end (the spine). On a regular grid every neighbour is
+	 * equally far, so length alone picks an arbitrary spanning tree, which looks like a maze.
+	 */
+	struct FWireGrid
+	{
+		FVector2D U = FVector2D(1.0, 0.0); // Along the rows
+		FVector2D V = FVector2D(0.0, 1.0); // Across them
+		double Spine = 0.0;                // Where on U the rows are joined
+		double Extent = 0.0;               // How long the rows are
+
+		explicit FWireGrid(const TArray<FWireNode>& Nodes)
+		{
+			// The buildings' own rotation, snapped to a quarter turn, gives the grid's axes.
+			for (const FWireNode& Node : Nodes)
+			{
+				if (!Node.bPole && Node.Actor)
+				{
+					const double Yaw = FMath::DegreesToRadians(FMath::Fmod(double(Node.Actor->GetActorRotation().Yaw) + 360.0, 90.0));
+					U = FVector2D(FMath::Cos(Yaw), FMath::Sin(Yaw));
+					V = FVector2D(-U.Y, U.X);
+					break;
+				}
+			}
+			double MinU = TNumericLimits<double>::Max(), MaxU = -MinU, MinV = MinU, MaxV = -MinU;
+			for (const FWireNode& Node : Nodes)
+			{
+				const FVector2D P(Node.Location);
+				MinU = FMath::Min(MinU, P | U); MaxU = FMath::Max(MaxU, P | U);
+				MinV = FMath::Min(MinV, P | V); MaxV = FMath::Max(MaxV, P | V);
+			}
+			if (MaxV - MinV > MaxU - MinU)
+			{
+				Swap(U, V);
+				Swap(MinU, MinV);
+				Swap(MaxU, MaxV);
+			}
+			Extent = MaxU - MinU;
+
+			// The spine goes at the end nearest the picked power poles, where the power most likely comes from.
+			double PoleU = 0.0;
+			int32 Poles = 0;
+			for (const FWireNode& Node : Nodes)
+			{
+				if (Node.bPole)
+				{
+					PoleU += FVector2D(Node.Location) | U;
+					Poles++;
+				}
+			}
+			Spine = Poles > 0 && PoleU / Poles > (MinU + MaxU) * 0.5 ? MaxU : MinU;
+		}
+
+		/** How a wire between two points scores against plain length: rows cheaper, crossings dearer away from the spine. */
+		double Factor(const FVector& A, const FVector& B) const
+		{
+			if (Extent <= 1.0)
+			{
+				return 1.0;
+			}
+			const FVector2D Delta = FVector2D(B) - FVector2D(A);
+			const double Along = FMath::Abs(Delta | U);
+			const double Across = FMath::Abs(Delta | V);
+			if (Across <= AxisTolerance * Along)
+			{
+				return RowBonus;
+			}
+			if (Along <= AxisTolerance * Across)
+			{
+				const double Nearest = FMath::Min(FMath::Abs((FVector2D(A) | U) - Spine), FMath::Abs((FVector2D(B) | U) - Spine));
+				return 1.0 + SpinePenalty * FMath::Min(1.0, Nearest / Extent);
+			}
+			return 1.0;
+		}
 	};
 
 	/** Groups that are already, or will be, on one circuit, with how many free connection slots each has left. */
@@ -1108,6 +1190,7 @@ void UAtlasSubsystem::PlanPower()
 	Plan.GroupsBefore = Circuits.Count;
 
 	// Candidate wires: each building to its nearest neighbours in other groups, as far as a wire reaches.
+	const FWireGrid Layout(Nodes);
 	TArray<FWireEdge> Edges;
 	TSet<uint64> Seen;
 	TArray<TPair<double, int32>> Near;
@@ -1147,7 +1230,7 @@ void UAtlasSubsystem::PlanPower()
 			const FVector Delta = Nodes[B].Ports[PortB].Location - Nodes[A].Ports[PortA].Location;
 			const double Long = FMath::Max(FMath::Abs(Delta.X), FMath::Abs(Delta.Y));
 			const double Diagonal = Long > 1.0 ? FMath::Min(FMath::Abs(Delta.X), FMath::Abs(Delta.Y)) / Long : 0.0;
-			double Score = Length * (1.0 + DiagonalPenalty * Diagonal);
+			double Score = Length * (1.0 + DiagonalPenalty * Diagonal) * Layout.Factor(Nodes[A].Location, Nodes[B].Location);
 			if (Nodes[A].bPole || Nodes[B].bPole)
 			{
 				Score *= PoleBonus;

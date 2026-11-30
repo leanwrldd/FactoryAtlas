@@ -39,6 +39,10 @@ namespace AtlasPainterDetail
 	constexpr int32 SmallHalfX = 15;
 	constexpr float SmallMinPixelsPerMetre = 0.8f;
 
+	// Minimal mode's cut: what is above it is tested for covering anything below it on a raster of this many
+	// position units a pixel, about 1.8 m, 128 to a grid cell.
+	constexpr int32 CoverPixelUnits = 32;
+
 	ISlateRHIRendererModule& Renderer()
 	{
 		return FModuleManager::Get().LoadModuleChecked<ISlateRHIRendererModule>(TEXT("SlateRHIRenderer"));
@@ -54,6 +58,12 @@ void FAtlasMapPainter::Reset()
 {
 	Slabs.Reset();
 	Chunks.Reset();
+	UncoveredBuffer.Reset();
+	UncoveredLarge = 0;
+	UncoveredSmall = 0;
+	UncoveredZCut = -1;
+	UncoveredCells = FIntRect(0, 0, -1, -1);
+	UncoveredVersions.Reset();
 	CellVersions.Reset();
 	CellSlabs.Reset();
 	DirtySlabs = FSlabMask();
@@ -108,6 +118,16 @@ bool FAtlasMapPainter::EnsureMaterial(UAtlasSubsystem& Atlas)
 	StatusMaterial->SetScalarParameterValue(TEXT("StatusMode"), 1.f);
 	StatusBrush = MakeShared<FSlateMaterialBrush>(*StatusMaterial.Get(), FVector2f(64.f, 64.f));
 	StatusHandle = FSlateApplication::Get().GetRenderer()->GetResourceHandle(*StatusBrush);
+
+	UncutMaterial.Reset(UMaterialInstanceDynamic::Create(Parent, GetTransientPackage()));
+	UncutMaterial->SetTextureParameterValue(TEXT("Palette"), Atlas.GetPalette());
+	if (UTexture2D* Shapes = Atlas.GetShapes())
+	{
+		UncutMaterial->SetTextureParameterValue(TEXT("Shapes"), Shapes);
+	}
+	UncutMaterial->SetScalarParameterValue(TEXT("ZMax"), float(ZMaxValue));
+	UncutBrush = MakeShared<FSlateMaterialBrush>(*UncutMaterial.Get(), FVector2f(64.f, 64.f));
+	UncutHandle = FSlateApplication::Get().GetRenderer()->GetResourceHandle(*UncutBrush);
 	return MaterialHandle.IsValid();
 }
 
@@ -117,6 +137,11 @@ void FAtlasMapPainter::SetScalar(const TCHAR* Name, float Value)
 	if (StatusMaterial)
 	{
 		StatusMaterial->SetScalarParameterValue(Name, Value);
+	}
+	// The uncut copy keeps its upper limit open: it draws only what was picked out as above the cut.
+	if (UncutMaterial && FCString::Strcmp(Name, TEXT("ZMax")) != 0)
+	{
+		UncutMaterial->SetScalarParameterValue(Name, Value);
 	}
 }
 
@@ -133,6 +158,13 @@ void FAtlasMapPainter::UpdateParameters(UAtlasSubsystem& Atlas)
 		AppliedHigh = Filter.Y;
 		SetScalar(TEXT("ZMin"), float(MetresToZ(Filter.X)));
 		SetScalar(TEXT("ZMax"), float(MetresToZ(Filter.Y)));
+	}
+
+	// Shapes are sized in metres, so the material needs the map's width to turn them into pixels.
+	if (MapWidthMetres != AppliedMapMetres)
+	{
+		AppliedMapMetres = MapWidthMetres;
+		SetScalar(TEXT("MapMetres"), MapWidthMetres);
 	}
 
 	const int32 Paint = Atlas.IsPaintMode() ? 1 : 0;
@@ -154,6 +186,10 @@ void FAtlasMapPainter::UpdateParameters(UAtlasSubsystem& Atlas)
 		AppliedOpacity = Settings.Opacity;
 		// Status lights stay solid however faint the buildings are drawn.
 		Material->SetScalarParameterValue(TEXT("Opacity"), Settings.Opacity);
+		if (UncutMaterial)
+		{
+			UncutMaterial->SetScalarParameterValue(TEXT("Opacity"), Settings.Opacity);
+		}
 	}
 }
 
@@ -348,6 +384,141 @@ int64 FAtlasMapPainter::DrawChunks(FSlateWindowElementList& OutDrawElements, int
 		Drawn += Draw.Count;
 	}
 	return Drawn;
+}
+
+void FAtlasMapPainter::UpdateUncovered(const FGrid& Grid, const FIntRect& Cells, int32 ZCut)
+{
+	using AtlasPainterDetail::CoverPixelUnits;
+	TArray<uint32> Versions;
+	for (int32 Y = Cells.Min.Y; Y <= Cells.Max.Y; Y++)
+	{
+		for (int32 X = Cells.Min.X; X <= Cells.Max.X; X++)
+		{
+			Versions.Add(Grid.Versions[Y * GridSize + X]);
+		}
+	}
+	if (ZCut == UncoveredZCut && Cells == UncoveredCells && Versions == UncoveredVersions)
+	{
+		return;
+	}
+	UncoveredZCut = ZCut;
+	UncoveredCells = Cells;
+	UncoveredVersions = MoveTemp(Versions);
+	UncoveredLarge = 0;
+	UncoveredSmall = 0;
+	if (Cells.Max.X < Cells.Min.X || Cells.Max.Y < Cells.Min.Y)
+	{
+		return;
+	}
+
+	// A raster over the cells in view of what stands at or below the cut, footprints as their bounding boxes.
+	constexpr int32 CellUnits = (PositionMax + 1) / GridSize;
+	constexpr int32 PixelsPerCell = CellUnits / CoverPixelUnits;
+	const int32 OriginX = Cells.Min.X * CellUnits;
+	const int32 OriginY = Cells.Min.Y * CellUnits;
+	const int32 Width = (Cells.Max.X - Cells.Min.X + 1) * PixelsPerCell;
+	const int32 Height = (Cells.Max.Y - Cells.Min.Y + 1) * PixelsPerCell;
+	TArray<uint64> Bits;
+	Bits.SetNumZeroed((Width * Height + 63) / 64);
+
+	// Half sizes are in 10 cm steps, positions in steps of the map's width over PositionMax.
+	const float UnitsPerHalfX = float(10.0 * PositionMax / MapWidthCm);
+	const float UnitsPerHalfY = float(10.0 * PositionMax / MapHeightCm);
+	// The pixels whose centres the box covers, clipped to the raster; always at least the pixel it is centred in.
+	const auto PixelsOf = [&](const FVector4f& Record, FIntRect& Out) -> bool
+	{
+		const FDecoded D(Record);
+		const float Radians = float(D.Angle) * (UE_TWO_PI / 1024.f);
+		const float C = FMath::Abs(FMath::Cos(Radians)), S = FMath::Abs(FMath::Sin(Radians));
+		const float ExtentX = (C * D.HalfX + S * D.HalfY) * UnitsPerHalfX;
+		const float ExtentY = (S * D.HalfX + C * D.HalfY) * UnitsPerHalfY;
+		const float Px = float(D.X - OriginX) / CoverPixelUnits;
+		const float Py = float(D.Y - OriginY) / CoverPixelUnits;
+		const float Ex = ExtentX / CoverPixelUnits, Ey = ExtentY / CoverPixelUnits;
+		int32 MinX = FMath::CeilToInt32(Px - Ex - 0.5f), MaxX = FMath::FloorToInt32(Px + Ex - 0.5f);
+		int32 MinY = FMath::CeilToInt32(Py - Ey - 0.5f), MaxY = FMath::FloorToInt32(Py + Ey - 0.5f);
+		if (MinX > MaxX) { MinX = MaxX = FMath::FloorToInt32(Px); }
+		if (MinY > MaxY) { MinY = MaxY = FMath::FloorToInt32(Py); }
+		Out = FIntRect(FMath::Max(MinX, 0), FMath::Max(MinY, 0), FMath::Min(MaxX, Width - 1), FMath::Min(MaxY, Height - 1));
+		return Out.Min.X <= Out.Max.X && Out.Min.Y <= Out.Max.Y;
+	};
+
+	for (int32 Y = Cells.Min.Y; Y <= Cells.Max.Y; Y++)
+	{
+		for (int32 X = Cells.Min.X; X <= Cells.Max.X; X++)
+		{
+			// Each cell is sorted by height, so what is at or below the cut is the front of it.
+			const TArray<FVector4f>& Cell = Grid.Cells[Y * GridSize + X];
+			const int32 Split = Algo::UpperBoundBy(Cell, ZCut, &DecodeZ);
+			for (int32 i = 0; i < Split; i++)
+			{
+				FIntRect Box;
+				if (!PixelsOf(Cell[i], Box))
+				{
+					continue;
+				}
+				for (int32 Row = Box.Min.Y; Row <= Box.Max.Y; Row++)
+				{
+					for (int32 Column = Box.Min.X; Column <= Box.Max.X; Column++)
+					{
+						const int32 Bit = Row * Width + Column;
+						Bits[Bit >> 6] |= uint64(1) << (Bit & 63);
+					}
+				}
+			}
+		}
+	}
+
+	const auto Covers = [&](const FIntRect& Box)
+	{
+		for (int32 Row = Box.Min.Y; Row <= Box.Max.Y; Row++)
+		{
+			for (int32 Column = Box.Min.X; Column <= Box.Max.X; Column++)
+			{
+				const int32 Bit = Row * Width + Column;
+				if (Bits[Bit >> 6] & (uint64(1) << (Bit & 63)))
+				{
+					return true;
+				}
+			}
+		}
+		return false;
+	};
+
+	TArray<FVector4f> Large, Small;
+	for (int32 Y = Cells.Min.Y; Y <= Cells.Max.Y; Y++)
+	{
+		for (int32 X = Cells.Min.X; X <= Cells.Max.X; X++)
+		{
+			const TArray<FVector4f>& Cell = Grid.Cells[Y * GridSize + X];
+			for (int32 i = Algo::UpperBoundBy(Cell, ZCut, &DecodeZ); i < Cell.Num(); i++)
+			{
+				FIntRect Box;
+				if (PixelsOf(Cell[i], Box) && Covers(Box))
+				{
+					continue;
+				}
+				(FDecoded(Cell[i]).HalfX >= AtlasPainterDetail::SmallHalfX ? Large : Small).Add(Cell[i]);
+			}
+		}
+	}
+	if (Large.IsEmpty() && Small.IsEmpty())
+	{
+		return;
+	}
+
+	// Lowest first across cells, so a higher one still lands on a lower one.
+	Algo::StableSortBy(Large, &DecodeZ);
+	Algo::StableSortBy(Small, &DecodeZ);
+	UncoveredLarge = Large.Num();
+	UncoveredSmall = Small.Num();
+	FSlateInstanceBufferData Data = MoveTemp(Large);
+	Data.Append(Small);
+	if (!UncoveredBuffer)
+	{
+		UncoveredBuffer = AtlasPainterDetail::Renderer().CreateInstanceBuffer(Data.Num());
+	}
+	UncoveredBuffer->Update(Data);
 }
 
 void FAtlasMapPainter::UploadSlabs(const FGrid& Grid, int64& Budget)
@@ -800,11 +971,27 @@ int32 FAtlasMapPainter::Paint(UAtlasSubsystem& Atlas, EView View, FVector2f Orig
 	}
 
 	const int32 DrawLayer = LayerId + 1;
+	int32 TopLayer = DrawLayer;
 	int64 DrawnInstances = 0;
 	if (bBuildings && bMinimal)
 	{
-		DrawnInstances = DrawChunks(OutDrawElements, DrawLayer, Vertices, ViewCells, PixelsPerMetre >= AtlasPainterDetail::SmallMinPixelsPerMetre,
+		const bool bSmall = PixelsPerMetre >= AtlasPainterDetail::SmallMinPixelsPerMetre;
+		DrawnInstances = DrawChunks(OutDrawElements, DrawLayer, Vertices, ViewCells, bSmall,
 			MetresToZ(AppliedLow) / SlabSteps, MetresToZ(AppliedHigh) / SlabSteps);
+
+		// Above the cut, what covers nothing below it still shows, on a layer of its own over the cut map.
+		const FGrid* Grid = Atlas.GetGrid();
+		if (MaxHeightMetres < HeightFilterMaxMetres && Grid && UncutHandle.IsValid())
+		{
+			UpdateUncovered(*Grid, ViewCells, MetresToZ(AppliedHigh));
+			const int32 Count = UncoveredLarge + (bSmall ? UncoveredSmall : 0);
+			if (UncoveredBuffer && Count > 0)
+			{
+				TopLayer = DrawLayer + 1;
+				FSlateDrawElement::MakeCustomVerts(OutDrawElements, TopLayer, UncutHandle, Vertices, Indices, UncoveredBuffer.Get(), 0, uint32(Count));
+				DrawnInstances += Count;
+			}
+		}
 	}
 	else if (bBuildings)
 	{
@@ -819,7 +1006,6 @@ int32 FAtlasMapPainter::Paint(UAtlasSubsystem& Atlas, EView View, FVector2f Orig
 		}
 	}
 
-	int32 TopLayer = DrawLayer;
 	if (Atlas.IsRadiationShown())
 	{
 		uint32 Version = 0;
@@ -827,7 +1013,7 @@ int32 FAtlasMapPainter::Paint(UAtlasSubsystem& Atlas, EView View, FVector2f Orig
 		UpdateBuffer(Circles, Version, RadiationVersion, RadiationCount, RadiationBuffer);
 		if (RadiationBuffer && RadiationCount > 0)
 		{
-			TopLayer = DrawLayer + 1;
+			TopLayer = TopLayer + 1;
 			FSlateDrawElement::MakeCustomVerts(OutDrawElements, TopLayer, MaterialHandle, Vertices, Indices, RadiationBuffer.Get(), 0, uint32(RadiationCount));
 		}
 	}

@@ -357,7 +357,22 @@ namespace Atlas::Realistic
 	int32 Paint(FVector2f Origin, FVector2f Scale, const FSlateRect& CullingRect, FSlateWindowElementList& Out, int32 LayerId)
 	{
 		using namespace AtlasRealisticDetail;
-		if (bMissing || FMath::IsNearlyZero(Scale.X) || FMath::IsNearlyZero(Scale.Y))
+		if (FMath::IsNearlyZero(Scale.X) || FMath::IsNearlyZero(Scale.Y))
+		{
+			return INDEX_NONE;
+		}
+		// The imagery is the stock map's. Another map gets a plain ground instead: the game's own image there is
+		// often the stock map's leftover texture under fog of war, which hides the buildings in black.
+		if (!bStockMap)
+		{
+			const FVector2f End = Origin + Scale;
+			const FVector2f Min(FMath::Min(Origin.X, End.X), FMath::Min(Origin.Y, End.Y));
+			const FVector2f Max(FMath::Max(Origin.X, End.X), FMath::Max(Origin.Y, End.Y));
+			FSlateDrawElement::MakeBox(Out, LayerId, FPaintGeometry(Min, Max - Min, 1.f), FCoreStyle::Get().GetBrush(TEXT("GenericWhiteBox")),
+				ESlateDrawEffect::None, FLinearColor(0.045f, 0.05f, 0.055f, 1.f));
+			return LayerId;
+		}
+		if (bMissing)
 		{
 			return INDEX_NONE;
 		}

@@ -126,6 +126,7 @@ namespace Atlas
 	{
 		bool bValid = false;
 		bool bAuthority = false;
+		bool bCanAdjust = false; // Clock, pause and recipe: with authority, or a client that can ask the host
 		bool bFactory = false; // A machine, so the clock, pause and recipe lines apply
 		bool bCanChangeClock = false;
 		bool bCanBoost = false;
@@ -225,6 +226,9 @@ namespace Atlas
 		// Basic map (Mods > Atlas): just the buildings. While on, SyncModConfig turns the hover, icons, lights, ports
 		// and spoilers below off over the menu's own values, and the map takes no clicks or tool keys.
 		bool bBasic = false;
+		// Read-only map (Mods > Atlas): no clicks or tool keys, as Basic map, but the hover, icons, lights and
+		// spoilers keep their own settings. Only the ports go, since nothing can be dragged from them.
+		bool bReadOnly = false;
 		bool bHoverLabel = true;
 		bool bHoverHeight = true;
 		bool bHoverCoordinates = true;
@@ -391,10 +395,41 @@ namespace Atlas
 	};
 
 	/**
-	 * What a pick on the map is for: dismantling it (Alt+F), changing the recipe of every machine in it (Alt+R), or
-	 * wiring everything in it onto one power circuit (a right drag in wire mode).
+	 * What a pick on the map is for: dismantling it (Alt+F), changing the recipe of every machine in it (Alt+R),
+	 * wiring everything in it onto one power circuit (a right drag in wire mode), or painting all of it (Alt+C).
 	 */
-	enum class EPickPurpose : uint8 { Dismantle, Recipe, Power };
+	enum class EPickPurpose : uint8 { Dismantle, Recipe, Power, Paint };
+
+	/**
+	 * One kind of building in a paint pick. A building filtered out stays picked, so a click brings it back, but it
+	 * is neither painted nor highlighted.
+	 */
+	struct FPaintKind
+	{
+		UClass* Class = nullptr;
+		FText Name;
+		int32 Count = 0;
+		int32 Excluded = 0; // How many of Count are filtered out
+	};
+
+	/**
+	 * Paint mode: what the picked buildings can take between them, and what they wear now. Swatch and Pattern are
+	 * only set when every building being painted shares them.
+	 */
+	struct FPaintPick
+	{
+		FCustomizeOptions Options; // Swatches, patterns and finishes that at least one picked kind takes; no materials
+		TArray<FPaintKind> Kinds;  // Most first
+		int32 Painted = 0;         // Picked buildings not filtered out
+		UClass* Swatch = nullptr;
+		UClass* Pattern = nullptr;
+		bool bSwatchMixed = false;
+		bool bPatternMixed = false;
+		bool bCustom = false;      // Everything painted wears the custom swatch
+		FLinearColor CustomPrimary = FLinearColor::White;
+		FLinearColor CustomSecondary = FLinearColor::White;
+		UClass* Finish = nullptr;
+	};
 
 	/** One power line connect mode would build, between two connections of picked buildings. */
 	struct FPlannedWire
@@ -443,6 +478,8 @@ namespace Atlas
 		EView View = EView::Game;
 		TArray<FRecipeGroup> RecipeGroups; // Recipe mode: the picked machines by kind, most first
 		FPowerPlan Power;                  // Connect mode: the wires that join the pick
+		FPaintPick Paint;                  // Paint mode: what the pick can take and wears now
+		TSet<uint64> PaintExcluded;        // Paint mode: picked buildings filtered out, by UAtlasSubsystem::PickKey
 		TArray<FDismantleTarget> Targets;
 		bool bPressed = false;
 		bool bBoxing = false;  // The press moved, so it is a box rather than a click
@@ -649,7 +686,9 @@ public:
 	void SyncModConfig();
 	/** Basic map is on: the map shows the buildings and takes no clicks or tool keys. */
 	bool IsBasic() const { return Settings.bBasic; }
-	/** Lets go of every tool and the selection, for Basic map. */
+	/** Basic or read-only map is on: the map only pans, zooms and shows; it takes no clicks or tool keys. */
+	bool IsReadOnly() const { return Settings.bBasic || Settings.bReadOnly; }
+	/** Lets go of every tool and the selection, for Basic and read-only map. */
 	void LeaveMapTools();
 
 	// Colours chosen by the player, per category or per building type
@@ -912,11 +951,26 @@ public:
 	bool IsDismantling(Atlas::EView View) const { return IsPicking(View) && Dismantle.Purpose == Atlas::EPickPurpose::Dismantle; }
 	bool IsChangingRecipes(Atlas::EView View) const { return IsPicking(View) && Dismantle.Purpose == Atlas::EPickPurpose::Recipe; }
 	bool IsConnecting(Atlas::EView View) const { return IsPicking(View) && Dismantle.Purpose == Atlas::EPickPurpose::Power; }
+	bool IsPainting(Atlas::EView View) const { return IsPicking(View) && Dismantle.Purpose == Atlas::EPickPurpose::Paint; }
 	/** A pick mode on or off for a view. On turns the other map tools off, and starts an empty pick; off ends either mode. */
 	void SetPicking(Atlas::EView View, Atlas::EPickPurpose Purpose, bool bOn);
 	void SetDismantling(Atlas::EView View, bool bOn) { SetPicking(View, Atlas::EPickPurpose::Dismantle, bOn); }
 	void SetChangingRecipes(Atlas::EView View, bool bOn) { SetPicking(View, Atlas::EPickPurpose::Recipe, bOn); }
 	void SetConnecting(Atlas::EView View, bool bOn) { SetPicking(View, Atlas::EPickPurpose::Power, bOn); }
+	void SetPainting(Atlas::EView View, bool bOn) { SetPicking(View, Atlas::EPickPurpose::Paint, bOn); }
+
+	// Paint mode (AtlasCustomize.cpp): every picked building not filtered out takes the change, where it can.
+	/** Goes up whenever the paint pick's options or kinds change, so the paint panel knows to rebuild. */
+	uint32 GetPaintVersion() const { return PaintVersion; }
+	void SetPickedSwatch(UClass* Swatch);
+	void SetPickedCustomColor(const FLinearColor& Primary, const FLinearColor& Secondary, UClass* Finish);
+	void SetPickedPattern(UClass* Pattern);
+	/** A quarter turn for every painted building wearing a pattern. */
+	void RotatePickedPattern();
+	/** Filters every picked building of a kind out of the paint, or, when all of them already are, back in. */
+	void TogglePaintKind(UClass* Class);
+	/** What tells picked buildings apart, as the pick itself does. */
+	static uint64 PickKey(const Atlas::FDismantleTarget& Target);
 	/**
 	 * A right drag in wire or connect mode: switches wire mode to connect mode and starts a pick box from PressMetres,
 	 * where the drag began. Connect mode has no key of its own; this drag is the way in. False when neither mode is on.
@@ -964,6 +1018,24 @@ public:
 		OutVersion = UpgradeVersion;
 		return UpgradeRecords;
 	}
+
+	// Reversing a belt run (AtlasReverse.cpp)
+	struct FReversePreview
+	{
+		uint64 Frame = MAX_uint64;
+		const AActor* Seed = nullptr;
+		int32 Belts = 0;
+		int32 Lifts = 0;
+		int32 Splitters = 0;
+		int32 Mergers = 0;
+		int32 OtherAttachments = 0;
+		int32 Ends = 0;   // Where the run meets machines and the like
+		bool bTooLong = false;
+	};
+	/** The run the selected belt or lift is on, worked out at most once a frame. */
+	const FReversePreview& GetReversePreview() const;
+	/** Turns round the selected belt or lift, or its whole run; a client asks the host. */
+	void ReverseSelected(bool bWholeRun);
 
 	// Status lights (AtlasStatus.cpp)
 	/** One record per machine with a light, drawn by the status material. Null when the lights are off. */
@@ -1135,6 +1207,9 @@ private:
 	/** Keeps the option icons loaded; the descriptors hold them only through soft pointers. */
 	UPROPERTY(Transient)
 	TArray<TObjectPtr<UTexture2D>> CustomizeIcons;
+	/** The same for the paint panel's options, which outlive any one selection. */
+	UPROPERTY(Transient)
+	TArray<TObjectPtr<UTexture2D>> PaintIcons;
 	void RefreshCustomizeOptions();
 	void SetSelectedPatternRotation(uint8 Rotation);
 	/** The copied look: whole customization data, plus the material by descriptor and name, since material families differ. */
@@ -1173,6 +1248,19 @@ private:
 	TMap<UClass*, UTexture2D*> RecipeIconCache;
 	double RecipeIconsSeconds = -1.0;
 	bool bRecipeIconsDirty = true;
+
+	/**
+	 * A clock or pause change a client asked the host for, shown at once instead of waiting for the machine to
+	 * replicate it. Dropped after a few seconds, or as soon as the host answers with an error.
+	 */
+	struct FAskedAdjust
+	{
+		TWeakObjectPtr<AFGBuildable> Building;
+		TOptional<float> Clock;
+		TOptional<bool> bPaused;
+		double Seconds = 0.0;
+	};
+	FAskedAdjust AskedAdjust;
 
 	Atlas::FHover Hover;
 	Atlas::EView HoverView = Atlas::EView::Game;
@@ -1266,6 +1354,18 @@ private:
 	void CountDismantle();
 	/** Recipe mode: groups the picked machines by kind, with the recipes each kind can run. */
 	void GroupRecipes();
+	/** Paint mode: works out Dismantle.Paint from the pick. */
+	void RefreshPaintPick();
+	/** Whether a picked building takes paint at all. */
+	bool CanPaintTarget(const Atlas::FDismantleTarget& Target) const;
+	/**
+	 * Selects each picked building not filtered out in turn, so the selection's own customize code works on it, then
+	 * puts the selection back as it was. Each returns false to stop.
+	 */
+	void ForEachPaintTarget(TFunctionRef<bool(const Atlas::FDismantleTarget&)> Each);
+	/** Runs Change on every painted building and says how it went. */
+	void PaintPicked(const TCHAR* What, TFunctionRef<void()> Change);
+	uint32 PaintVersion = 0;
 	/** Whether the current pick mode takes this building: anything to dismantle, only manufacturers for recipes. */
 	bool PickAccepts(const Atlas::FDismantleTarget& Target) const;
 	/** Connect mode: plans the power lines that join the pick into one circuit (AtlasWires.cpp). */
@@ -1284,6 +1384,7 @@ private:
 	static bool IsWirable(const AFGBuildable* Building);
 
 	// Upgrading a belt line
+	mutable FReversePreview ReversePreview;
 	Atlas::FUpgradeTool Upgrade;
 	TArray<FVector4f> UpgradeRecords;
 	uint32 UpgradeVersion = 0;

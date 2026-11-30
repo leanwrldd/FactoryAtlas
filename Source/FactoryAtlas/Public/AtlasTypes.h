@@ -2,6 +2,8 @@
 
 #include "CoreMinimal.h"
 
+class UWorld;
+
 /**
  * One shape on the map is four floats. Every field below is an integer that fits in 24 bits, so a float
  * carries it exactly and the material can read it back with power-of-two floor and fmod:
@@ -16,12 +18,24 @@
  */
 namespace Atlas
 {
-	// Same bounds Cartograph worked out from SCIM.
-	constexpr double MapWestCm = -324698.832031;
-	constexpr double MapNorthCm = -375000.0;
-	constexpr double MapWidthCm = 750000.664062;
-	constexpr double MapHeightCm = 750000.0;
-	constexpr float MapWidthMetres = 7500.f;
+	// The stock map's bounds, the ones Cartograph worked out from SCIM.
+	constexpr double StockMapWestCm = -324698.832031;
+	constexpr double StockMapNorthCm = -375000.0;
+	constexpr double StockMapWidthCm = 750000.664062;
+	constexpr double StockMapHeightCm = 750000.0;
+
+	// The world rectangle map UV 0..1 covers. The stock map's until UpdateMapBounds reads the level's own from its
+	// minimap capture actor, which is what the game's map is drawn from, so another map lines up with the game's.
+	inline double MapWestCm = StockMapWestCm;
+	inline double MapNorthCm = StockMapNorthCm;
+	inline double MapWidthCm = StockMapWidthCm;
+	inline double MapHeightCm = StockMapHeightCm;
+	inline float MapWidthMetres = 7500.f;
+	// False on any other map: the realistic imagery is the stock map's and would cover the wrong ground.
+	inline bool bStockMap = true;
+
+	/** Reads the world's map bounds. True when they changed, so anything placed with the old ones is stale. */
+	bool UpdateMapBounds(const ::UWorld* World);
 
 	constexpr int32 GridSize = 32;
 	constexpr int32 GridCells = GridSize * GridSize;
@@ -158,7 +172,7 @@ namespace Atlas
 	enum class ECategory : uint8
 	{
 		Foundations, Walls, Roofs, Structures, Belts, Lifts, Pipes, Hypertubes, Rails, Paths,
-		Production, Extraction, Generators, PowerLines, Logistics, Storage, Stations, Other,
+		Production, Extraction, Generators, PowerLines, Logistics, Storage, Stations, Signs, RoadMaker, Other,
 		Count
 	};
 
@@ -167,8 +181,9 @@ namespace Atlas
 		static const TCHAR* Names[] = {
 			TEXT("Foundations"), TEXT("Walls"), TEXT("Roofs"), TEXT("Structures"), TEXT("Conveyor Belts"), TEXT("Conveyor Lifts"),
 			TEXT("Pipelines"), TEXT("Hypertubes"), TEXT("Railways"), TEXT("Roads and Paths"), TEXT("Production"), TEXT("Extraction"),
-			TEXT("Power Generation"), TEXT("Power Lines"), TEXT("Logistics"), TEXT("Storage"), TEXT("Stations"), TEXT("Other"),
+			TEXT("Power Generation"), TEXT("Power Lines"), TEXT("Logistics"), TEXT("Storage"), TEXT("Stations"), TEXT("Signs and Decor"), TEXT("Road Maker"), TEXT("Other"),
 		};
+		static_assert(UE_ARRAY_COUNT(Names) == int32(ECategory::Count), "A name per category");
 		return Names[int32(Category)];
 	}
 
@@ -177,8 +192,9 @@ namespace Atlas
 		static const FColor Colors[] = {
 			FColor(92, 98, 108), FColor(122, 128, 138), FColor(108, 112, 124), FColor(140, 138, 130), FColor(255, 158, 41), FColor(255, 204, 76),
 			FColor(51, 184, 242), FColor(184, 107, 255), FColor(184, 173, 153), FColor(150, 150, 165), FColor(71, 217, 122), FColor(242, 89, 89),
-			FColor(255, 219, 51), FColor(255, 242, 140), FColor(242, 140, 140), FColor(214, 150, 95), FColor(64, 230, 217), FColor(204, 204, 204),
+			FColor(255, 219, 51), FColor(255, 242, 140), FColor(242, 140, 140), FColor(214, 150, 95), FColor(64, 230, 217), FColor(240, 120, 200), FColor(112, 122, 142), FColor(204, 204, 204),
 		};
+		static_assert(UE_ARRAY_COUNT(Colors) == int32(ECategory::Count), "A colour per category");
 		return Colors[int32(Category)];
 	}
 

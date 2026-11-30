@@ -459,7 +459,7 @@ bool UAtlasSubsystem::TakeBuildGunBlueprint(EView View)
 
 void UAtlasSubsystem::OnMapOpened(EView View)
 {
-	if (Settings.bBasic)
+	if (IsReadOnly())
 	{
 		return; // No placing from the map: the build gun's blueprint stays in the build gun
 	}
