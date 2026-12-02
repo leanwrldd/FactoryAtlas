@@ -73,9 +73,6 @@ arrives over the first few seconds after a player opens it, then stays up to dat
 far from you are shown but can't be clicked until you get near them. A dedicated server can't send its map yet,
 so on one, players only see buildings near where they've been.
 
-Client support is new and hasn't been tested in a real multiplayer game yet. If something goes wrong, please
-let me know.
-
 ## Performance
 
 Each building is a 16-byte record, and the GPU draws them all in a few instanced draw calls. Nothing is rendered to
