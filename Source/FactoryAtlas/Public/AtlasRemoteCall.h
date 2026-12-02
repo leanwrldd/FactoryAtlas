@@ -50,6 +50,22 @@ struct FAtlasWirePair
 	TObjectPtr<UFGCircuitConnectionComponent> To;
 };
 
+/** One cell of the host's pattern atlas: which pattern, at which quarter turn. */
+USTRUCT()
+struct FAtlasMirrorPattern
+{
+	GENERATED_BODY()
+
+	UPROPERTY()
+	FString Desc;
+
+	UPROPERTY()
+	uint8 Turns = 0;
+
+	UPROPERTY()
+	int32 Cell = 0;
+};
+
 UCLASS(NotBlueprintable)
 class FACTORYATLAS_API UAtlasRemoteCallObject : public UFGRemoteCallObject
 {
@@ -81,6 +97,36 @@ public:
 
 	UFUNCTION(Client, Reliable)
 	void Client_Result(const FString& Text, bool bError);
+
+	// Map sync: the game only sends a client the buildings near its player, so the host sends its own map records
+	// (AtlasMirror.cpp). A dedicated server has no map, so it never answers and the client keeps drawing its own.
+
+	/** bRefresh: the client wants a fresh copy, since repaints raise no event and the copy's paint goes stale. */
+	UFUNCTION(Server, Reliable)
+	void Server_RequestMap(bool bRefresh);
+
+	UFUNCTION(Client, Reliable)
+	void Client_MapTypes(int32 First, const TArray<FString>& Paths);
+
+	UFUNCTION(Client, Reliable)
+	void Client_MapPaints(int32 First, const TArray<FColor>& Colors);
+
+	UFUNCTION(Client, Reliable)
+	void Client_MapPatterns(const TArray<FAtlasMirrorPattern>& Patterns);
+
+	/** A copy of the host's map follows, in chunks. Counts: buildings of each host type. */
+	UFUNCTION(Client, Reliable)
+	void Client_MapBegin(int32 Serial, const TArray<int32>& Counts);
+
+	UFUNCTION(Client, Reliable)
+	void Client_MapChunk(int32 Serial, const TArray<uint8>& Data, int32 Count);
+
+	UFUNCTION(Client, Reliable)
+	void Client_MapEnd(int32 Serial);
+
+	/** Changes to the host's map. Counts: (host type, buildings) for each count that changed. */
+	UFUNCTION(Client, Reliable)
+	void Client_MapOps(const TArray<uint8>& Data, int32 Count, const TArray<FIntPoint>& Counts);
 
 private:
 	/** An RCO needs one replicated property, or it is never set up for replication. */

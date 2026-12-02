@@ -88,21 +88,16 @@ namespace Atlas
 	};
 }
 
-UTexture2D* UAtlasSubsystem::GetShapes()
+UTexture2D* Atlas::MakeMaskAtlas(int32 Pixels, uint8 Fill)
 {
-	if (Shapes)
-	{
-		return Shapes;
-	}
-
 	// Every mip filled before the resource is made; see MakeTexture in AtlasRealistic.cpp for why.
-	UTexture2D* Texture = UTexture2D::CreateTransient(ShapeAtlasPixels, ShapeAtlasPixels, PF_G8);
+	UTexture2D* Texture = UTexture2D::CreateTransient(Pixels, Pixels, PF_G8);
 	if (!Texture)
 	{
 		return nullptr;
 	}
 	FTexturePlatformData* Platform = Texture->GetPlatformData();
-	for (int32 Mip = 0, Size = ShapeAtlasPixels; Mip < ShapeMips; Mip++, Size /= 2)
+	for (int32 Mip = 0, Size = Pixels; Mip < ShapeMips; Mip++, Size /= 2)
 	{
 		FTexture2DMipMap* Level = Mip == 0 ? &Platform->Mips[0] : new FTexture2DMipMap(Size, Size, 1);
 		if (Mip > 0)
@@ -110,8 +105,7 @@ UTexture2D* UAtlasSubsystem::GetShapes()
 			Platform->Mips.Add(Level);
 		}
 		Level->BulkData.Lock(LOCK_READ_WRITE);
-		// White is a plain box, so a type with no shape yet draws just as it did before.
-		FMemory::Memset(Level->BulkData.Realloc(int64(Size) * Size), 0xFF, int64(Size) * Size);
+		FMemory::Memset(Level->BulkData.Realloc(int64(Size) * Size), Fill, int64(Size) * Size);
 		Level->BulkData.Unlock();
 	}
 	Texture->SRGB = false;
@@ -122,7 +116,69 @@ UTexture2D* UAtlasSubsystem::GetShapes()
 	Texture->LODGroup = TEXTUREGROUP_UI;
 	Texture->NeverStream = true;
 	Texture->UpdateResource();
-	Shapes = Texture;
+	return Texture;
+}
+
+void Atlas::WriteMaskCell(UTexture2D* Texture, int32 CellsPerRow, int32 Cell, const TArray<uint8>& Inner)
+{
+	if (!Texture || Inner.Num() != ShapeInner * ShapeInner)
+	{
+		return;
+	}
+
+	// The whole cell, border included, then each mip by averaging. Cells sit on a power-of-two grid, so a cell's
+	// mips are the atlas's mips there.
+	TArray<uint8> Level;
+	Level.SetNumZeroed(ShapeCell * ShapeCell);
+	for (int32 Y = 0; Y < ShapeInner; Y++)
+	{
+		FMemory::Memcpy(Level.GetData() + (Y + ShapePad) * ShapeCell + ShapePad, Inner.GetData() + Y * ShapeInner, ShapeInner);
+	}
+
+	const int32 CellX = Cell % CellsPerRow;
+	const int32 CellY = Cell / CellsPerRow;
+	for (int32 Mip = 0, Size = ShapeCell; Mip < ShapeMips; Mip++, Size /= 2)
+	{
+		if (Mip > 0)
+		{
+			TArray<uint8> Half;
+			Half.SetNumUninitialized(Size * Size);
+			const int32 Wide = Size * 2;
+			for (int32 Y = 0; Y < Size; Y++)
+			{
+				for (int32 X = 0; X < Size; X++)
+				{
+					const uint8* In = Level.GetData() + Y * 2 * Wide + X * 2;
+					Half[Y * Size + X] = uint8((int32(In[0]) + In[1] + In[Wide] + In[Wide + 1] + 2) / 4);
+				}
+			}
+			Level = MoveTemp(Half);
+		}
+
+		FUpdateTextureRegion2D* Region = new FUpdateTextureRegion2D(CellX * Size, CellY * Size, 0, 0, Size, Size);
+		uint8* Copy = static_cast<uint8*>(FMemory::Malloc(Level.Num()));
+		FMemory::Memcpy(Copy, Level.GetData(), Level.Num());
+		Texture->UpdateTextureRegions(Mip, 1, Region, Size, 1, Copy, [](uint8* Data, const FUpdateTextureRegion2D* UsedRegion)
+		{
+			FMemory::Free(Data);
+			delete UsedRegion;
+		});
+	}
+}
+
+UTexture2D* UAtlasSubsystem::GetShapes()
+{
+	if (Shapes)
+	{
+		return Shapes;
+	}
+
+	// White is a plain box, so a type with no shape yet draws just as it did before.
+	Shapes = MakeMaskAtlas(ShapeAtlasPixels, 0xFF);
+	if (!Shapes)
+	{
+		return nullptr;
+	}
 
 	// Types that came before the atlas did.
 	for (int32 i = 0; i < Types.Num(); i++)
@@ -164,49 +220,7 @@ void UAtlasSubsystem::QueueShape(int32 TypeId)
 
 void UAtlasSubsystem::WriteShapeCell(int32 TypeId, const TArray<uint8>& Inner)
 {
-	if (!Shapes || Inner.Num() != ShapeInner * ShapeInner)
-	{
-		return;
-	}
-
-	// The whole cell, border included, then each mip by averaging. Cells sit on a power-of-two grid, so a cell's
-	// mips are the atlas's mips there.
-	TArray<uint8> Level;
-	Level.SetNumZeroed(ShapeCell * ShapeCell);
-	for (int32 Y = 0; Y < ShapeInner; Y++)
-	{
-		FMemory::Memcpy(Level.GetData() + (Y + ShapePad) * ShapeCell + ShapePad, Inner.GetData() + Y * ShapeInner, ShapeInner);
-	}
-
-	const int32 CellX = TypeId % ShapeCellsPerRow;
-	const int32 CellY = TypeId / ShapeCellsPerRow;
-	for (int32 Mip = 0, Size = ShapeCell; Mip < ShapeMips; Mip++, Size /= 2)
-	{
-		if (Mip > 0)
-		{
-			TArray<uint8> Half;
-			Half.SetNumUninitialized(Size * Size);
-			const int32 Wide = Size * 2;
-			for (int32 Y = 0; Y < Size; Y++)
-			{
-				for (int32 X = 0; X < Size; X++)
-				{
-					const uint8* In = Level.GetData() + Y * 2 * Wide + X * 2;
-					Half[Y * Size + X] = uint8((int32(In[0]) + In[1] + In[Wide] + In[Wide + 1] + 2) / 4);
-				}
-			}
-			Level = MoveTemp(Half);
-		}
-
-		FUpdateTextureRegion2D* Region = new FUpdateTextureRegion2D(CellX * Size, CellY * Size, 0, 0, Size, Size);
-		uint8* Copy = static_cast<uint8*>(FMemory::Malloc(Level.Num()));
-		FMemory::Memcpy(Copy, Level.GetData(), Level.Num());
-		Shapes->UpdateTextureRegions(Mip, 1, Region, Size, 1, Copy, [](uint8* Data, const FUpdateTextureRegion2D* UsedRegion)
-		{
-			FMemory::Free(Data);
-			delete UsedRegion;
-		});
-	}
+	WriteMaskCell(Shapes, ShapeCellsPerRow, TypeId, Inner);
 }
 
 bool UAtlasSubsystem::TickShapes(float DeltaSeconds)

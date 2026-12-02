@@ -110,6 +110,10 @@ bool FAtlasMapPainter::EnsureMaterial(UAtlasSubsystem& Atlas)
 	{
 		Material->SetTextureParameterValue(TEXT("Shapes"), Shapes);
 	}
+	if (UTexture2D* Patterns = Atlas.GetPatterns())
+	{
+		Material->SetTextureParameterValue(TEXT("Patterns"), Patterns);
+	}
 	Brush = MakeShared<FSlateMaterialBrush>(*Material.Get(), FVector2f(64.f, 64.f));
 	MaterialHandle = FSlateApplication::Get().GetRenderer()->GetResourceHandle(*Brush);
 
@@ -124,6 +128,10 @@ bool FAtlasMapPainter::EnsureMaterial(UAtlasSubsystem& Atlas)
 	if (UTexture2D* Shapes = Atlas.GetShapes())
 	{
 		UncutMaterial->SetTextureParameterValue(TEXT("Shapes"), Shapes);
+	}
+	if (UTexture2D* Patterns = Atlas.GetPatterns())
+	{
+		UncutMaterial->SetTextureParameterValue(TEXT("Patterns"), Patterns);
 	}
 	UncutMaterial->SetScalarParameterValue(TEXT("ZMax"), float(ZMaxValue));
 	UncutBrush = MakeShared<FSlateMaterialBrush>(*UncutMaterial.Get(), FVector2f(64.f, 64.f));

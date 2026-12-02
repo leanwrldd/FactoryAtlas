@@ -71,6 +71,22 @@ namespace Atlas
 	constexpr int32 StatusDotPixels = 5;
 	// Buildings in the way of a measure tool copy, drawn in red over the map.
 	constexpr int32 BlockedType = 1018;
+	/**
+	 * A foundation's pattern, drawn over it. The record is a square on the foundation, one height step above it so
+	 * the cell's height order puts it on its foundation and under whatever stands there. Its paint bits hold a cell
+	 * of the pattern atlas instead of a paint, and its palette slot holds the colour the pattern is drawn in. Unlike
+	 * the other types above 980 it keeps the height filter. It is not a building: nothing picks, counts or exports it.
+	 */
+	constexpr int32 PatternType = 1019;
+
+	/**
+	 * Pattern masks: the same cell layout as the shape atlas below (ShapeCell, ShapePad, ShapeInner), on a smaller
+	 * sheet. One cell per pattern and quarter turn in use, handed out as they appear; cell 0 means no pattern. The
+	 * material reads it in create_assets.py; the numbers there must match these.
+	 */
+	constexpr int32 PatternCellsPerRow = 16;
+	constexpr int32 PatternAtlasPixels = 64 * PatternCellsPerRow;
+	constexpr int32 MaxPatternCells = PatternCellsPerRow * PatternCellsPerRow;
 
 	/**
 	 * Building silhouettes: one cell of the shape atlas per type, cell index = type id, row by row. A cell is a
@@ -84,6 +100,7 @@ namespace Atlas
 	constexpr int32 ShapeCellsPerRow = 32;
 	constexpr int32 ShapeAtlasPixels = ShapeCell * ShapeCellsPerRow;
 	constexpr int32 ShapeMips = 4; // Enough for the material, which clamps to mip 2 so cells don't bleed
+	static_assert(PatternAtlasPixels == ShapeCell * PatternCellsPerRow, "Pattern cells are shape cells");
 
 	/** The game's production indicator, as a status light shows it. 0 means no light. */
 	enum class EStatusLight : uint8 { None = 0, Producing = 1, Overclocked = 2, Standby = 3, Error = 4, Count };

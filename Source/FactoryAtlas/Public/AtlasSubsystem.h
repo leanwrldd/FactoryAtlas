@@ -25,6 +25,7 @@ class UTextureRenderTarget2D;
 class USoundBase;
 struct FFactoryCustomizationData;
 struct FRuntimeBuildableInstanceData;
+struct FAtlasMirrorPattern;
 
 namespace Atlas
 {
@@ -232,10 +233,13 @@ namespace Atlas
 		bool bHoverLabel = true;
 		bool bHoverHeight = true;
 		bool bHoverCoordinates = true;
+		bool bHoverEfficiency = false;
+		bool bHoverClock = false;
 		bool bHighlight = true;
 		bool bOutlines = true;
 		bool bRadiation = false;
 		bool bRecipeIcons = true;
+		bool bPatterns = true; // Foundation patterns drawn on the foundations
 		bool bStatusLights = true; // A light in each machine's corner showing what it is doing
 		bool bHideSpoilers = false; // Spoiler-free: no collectibles, resource nodes, wells, spore flowers, gas pillars or radioactivity
 		// Free ports drawn on the map, by kind. A hidden kind can't be dragged from either.
@@ -286,6 +290,12 @@ namespace Atlas
 
 	/** Sets a scene capture up to look straight down at a show-only list of buildings, the same way every time. */
 	void ConfigureTopDownCapture(USceneCaptureComponent2D& Capture, UTextureRenderTarget2D* Target);
+
+	/** A one-channel atlas of ShapeMips mips, every texel Fill. Shapes and pattern masks are both kept in one. */
+	UTexture2D* MakeMaskAtlas(int32 Pixels, uint8 Fill);
+
+	/** Writes a ShapeInner-pixel mask into a cell of such an atlas, border and mips included. */
+	void WriteMaskCell(UTexture2D* Texture, int32 CellsPerRow, int32 Cell, const TArray<uint8>& Inner);
 
 	/**
 	 * Every static mesh a buildable class draws, with its transform relative to the actor: the lightweight instance
@@ -658,6 +668,11 @@ public:
 	const Atlas::FGrid* GetGrid() const { return bJobActive ? nullptr : Grid.Get(); }
 
 	void HandleLightweight(UClass* Class, const FRuntimeBuildableInstanceData& Data, bool bAdded);
+	/**
+	 * A lightweight's paint is changing: Apply changes it. When its look changed, its map records are swapped for
+	 * the new ones. Repaints raise no event, so the game's own paint functions are hooked to call this.
+	 */
+	void RepaintLightweight(AFGLightweightBuildableSubsystem* Lightweights, UClass* Class, int32 Index, TFunctionRef<void()> Apply);
 
 	// View state
 	const TArray<Atlas::FType>& GetTypes() const { return Types; }
@@ -829,6 +844,8 @@ public:
 	void FlushPalette();
 	/** The building silhouettes, one cell per type; see AtlasTypes.h. Made on first use, filled in as types appear. */
 	UTexture2D* GetShapes();
+	/** Foundation pattern masks, one cell per pattern and quarter turn; see AtlasTypes.h. Made on first use. */
+	UTexture2D* GetPatterns();
 
 	/** Changes whenever the list of building types or their counts change; each menu keeps the one it built. */
 	uint32 GetMenuVersion();
@@ -872,6 +889,22 @@ public:
 	bool CanDismantleOrWire() const { return CanBuildBelts() || CanAskHost(); }
 	/** The host's answer to a request from this client. */
 	void OnHostResult(const FString& Text, bool bError);
+
+	// Host map sync (AtlasMirror.cpp). The game only sends a client the buildings near its player, so a client's map
+	// draws the host's records instead: the host sends all of them once, then every change.
+	/** Host: a client asked for the map, or with bRefresh for a fresh copy because repaints raise no event. */
+	void AddMirrorClient(class UAtlasRemoteCallObject* Client, bool bRefresh);
+	/** Client: the host's tables, which its records' type, paint and pattern numbers index. */
+	void OnMirrorTypes(int32 First, const TArray<FString>& Paths);
+	void OnMirrorPaints(int32 First, const TArray<FColor>& Colors);
+	void OnMirrorPatterns(const TArray<FAtlasMirrorPattern>& Cells);
+	/** Client: a copy of the host's map, in chunks, then the changes made since it was taken. */
+	void OnMirrorBegin(int32 Serial, const TArray<int32>& Counts);
+	void OnMirrorChunk(int32 Serial, const TArray<uint8>& Data, int32 Count);
+	void OnMirrorEnd(int32 Serial);
+	void OnMirrorOps(const TArray<uint8>& Data, int32 Count, const TArray<FIntPoint>& Counts);
+	/** Client: the map shows the host's buildings, not only the ones the game has sent this client. */
+	bool IsMirrored() const { return Mirror.bActive; }
 	/** A building made outside the game's own build flow, which the game told the map about too early. */
 	void NoteBuilt(AFGBuildable* Buildable) { OnBuildableAdded(Buildable); }
 	/** Toasts why the map can't build right now; NotHostText is the message for a multiplayer client. */
@@ -1042,6 +1075,8 @@ public:
 	const Atlas::FGrid* GetStatusGrid() const { return bStatusActive ? StatusGrid.Get() : nullptr; }
 	/** The light on the hovered building, None when it has none or the lights are off. */
 	Atlas::EStatusLight GetHoverStatus() const;
+	/** Efficiency (0..1), clock (1 = 100%) and Somersloop boost of the hovered machine. False when it is not one. */
+	bool GetHoverMachine(float& OutEfficiency, float& OutClock, float& OutBoost);
 	/** atlas.StatusDump: every machine's status by class, and whether the lights agree with it. */
 	void DumpStatuses();
 
@@ -1075,6 +1110,13 @@ private:
 
 	int32 TypeFor(UClass* Class);
 	int32 PaintFor(const FFactoryCustomizationData& Data);
+	/** The palette index for a colour, adding it while there is room. 0, unpainted, when there isn't. */
+	int32 PaintIndexFor(FColor Color);
+	/** The pattern atlas cell for a building's pattern and its turn, handing one out the first time. 0 for none. */
+	int32 PatternCellFor(const FFactoryCustomizationData& Data);
+	int32 PatternCellForKey(UClass* Desc, uint8 Turns);
+	/** Adds a change to the grid's queue, and to what the host sends its clients. */
+	void QueueOp(const FVector4f& Record, bool bAdd);
 	/** True for a placed building Atlas should draw: not a lightweight stand-in, and not a part the HUB spawns for itself. */
 	static bool IsMappedActor(const AFGBuildable* Buildable);
 	void QueueActor(AFGBuildable* Buildable, bool bAdded);
@@ -1324,6 +1366,10 @@ private:
 	FVector4f WireHoverSource = FVector4f::Zero();
 	TWeakObjectPtr<AFGBuildable> WireHoverActor;
 	bool bWireHoverResolved = false;
+	// The machine behind the hover label, looked up only when the hovered record changes.
+	FVector4f MachineHoverSource = FVector4f::Zero();
+	TWeakObjectPtr<AFGBuildable> MachineHoverActor;
+	bool bMachineHoverResolved = false;
 	bool TickWire();
 	bool SpawnWireHologram();
 	void DestroyWireHologram();
@@ -1538,6 +1584,30 @@ private:
 	bool bShapeCacheLoaded = false;
 	bool bShapeCacheDirty = false;
 
+	// Foundation patterns (AtlasPatterns.cpp). A cell is handed out when a pattern and turn first appear, and its
+	// mask is drawn from the pattern's icon on a later tick, outside whatever painting asked for it.
+	bool TickPatterns();
+	void StopPatterns();
+	/** The pattern's icon as a mask, ShapeInner pixels a side; empty when it has no usable icon. */
+	TArray<uint8> ReadPatternMask(UClass* Desc);
+	void WritePatternCell(int32 Cell, const TArray<uint8>& Inner);
+	UPROPERTY(Transient)
+	TObjectPtr<UTexture2D> Patterns;
+	UPROPERTY(Transient)
+	TObjectPtr<UTextureRenderTarget2D> PatternTarget;
+	TMap<TPair<UClass*, uint8>, int32> PatternCells;
+	struct FPatternCellJob
+	{
+		TWeakObjectPtr<UClass> Desc;
+		uint8 Turns = 0;
+		int32 Cell = 0;
+	};
+	TArray<FPatternCellJob> PatternQueue;
+	/** By pattern: its unturned mask, so each turn of it reads the icon only once. */
+	TMap<TWeakObjectPtr<UClass>, TArray<uint8>> PatternMasks;
+	FTSTicker::FDelegateHandle PatternTicker;
+	int32 PatternCellsUsed = 0; // Cell 0 is no pattern, so the first one handed out is 1
+
 	FVector2f MapOrigin[int32(Atlas::EView::Count)] = {};
 	FVector2f MapScale[int32(Atlas::EView::Count)] = {};
 	/** Goes up whenever the grid changes, so the measure tool knows to look again. */
@@ -1580,4 +1650,55 @@ private:
 	bool IsRecordShown(const Atlas::FDecoded& Record) const;
 	void SnapDraft(Atlas::FMeasureView& State, const FVector2f& Metres) const;
 	FVector2f CursorMetres(Atlas::EView View) const { return MapCursorUv[int32(View)] * Atlas::MapWidthMetres; }
+
+	// Host map sync (AtlasMirror.cpp)
+	/** Host: one client that draws this map. */
+	struct FMirrorClient
+	{
+		TWeakObjectPtr<class UAtlasRemoteCallObject> Rco;
+		// How much of each table it has. The tables only grow, so this is all it needs.
+		int32 TypesSent = 0;
+		int32 PaintsSent = 0;
+		int32 PatternsSent = 0;
+		bool bNeedsSnapshot = true;
+		bool bRefreshAsked = false; // Gets a new copy after the rescan its request started
+		bool bLive = false;         // Has a copy, so it gets every change from here on
+		int32 Serial = 0;
+		TSharedPtr<const TArray<FVector4f>> Snapshot; // What is left of the copy to send
+		int32 NextRecord = 0;
+		TArray<Atlas::FOp> Ops;     // Changes waiting to go, from OpsHead on
+		int32 OpsHead = 0;
+		TArray<int32> CountsSent;   // By host type: the building count the client was last told
+	};
+	TArray<FMirrorClient> MirrorClients;
+	TArray<Atlas::FOp> MirrorOutbox; // Changes since the clients' queues were last filled
+	FTSTicker::FDelegateHandle MirrorTicker;
+	int32 MirrorSerial = 0;
+	double LastMirrorRefreshSeconds = -1000.0;
+	bool TickMirror();
+	void SendMirrorTables(FMirrorClient& Client);
+
+	/** Client: the host's map, coming in or in use. */
+	struct FMirrorState
+	{
+		bool bRequested = false;
+		double LastAskSeconds = -1000.0;
+		bool bActive = false;     // The grid holds the host's records, so local buildings no longer touch it
+		bool bAssembling = false; // A copy is coming in
+		bool bReady = false;      // A copy came in, and waits for the grid to be free
+		int32 Serial = -1;
+		TSharedPtr<Atlas::FGrid> Fresh;
+		TArray<Atlas::FOp> Buffered; // Changes that came while the copy was on its way, applied on top of it
+		// Host numbers to ours. INDEX_NONE: a building class this client doesn't have, whose records are dropped.
+		TArray<int32> TypeMap;
+		TArray<int32> PaintMap;
+		TArray<int32> PatternMap;
+		TArray<int32> HostCounts; // By host type
+	};
+	FMirrorState Mirror;
+	void RequestMirror(bool bRefresh);
+	void TryApplyMirror();
+	void ApplyMirrorCounts();
+	/** Swaps a host record's type, paint and pattern numbers for this client's. False when it can't be drawn here. */
+	bool RemapMirrored(FVector4f& Record) const;
 };

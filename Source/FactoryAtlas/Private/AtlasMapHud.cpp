@@ -2915,6 +2915,23 @@ public:
 		{
 			Lines.Add(FString::Printf(TEXT("Status  %s"), StatusLightName(Status)));
 		}
+		float Efficiency = 0.f, Clock = 0.f, Boost = 1.f;
+		if ((Settings.bHoverEfficiency || Settings.bHoverClock) && Sub()->GetHoverMachine(Efficiency, Clock, Boost))
+		{
+			if (Settings.bHoverEfficiency)
+			{
+				Lines.Add(FString::Printf(TEXT("Efficiency  %d%%"), FMath::RoundToInt32(Efficiency * 100.f)));
+			}
+			if (Settings.bHoverClock)
+			{
+				FString Line = FString::Printf(TEXT("Clock  %s%%"), *FString::SanitizeFloat(FMath::RoundToFloat(Clock * 1000.f) / 10.f, 0));
+				if (Boost > 1.001f)
+				{
+					Line += FString::Printf(TEXT("    Boost  x%s"), *FString::SanitizeFloat(FMath::RoundToFloat(Boost * 100.f) / 100.f, 0));
+				}
+				Lines.Add(Line);
+			}
+		}
 		if (Settings.bHoverHeight)
 		{
 			Lines.Add(FString::Printf(TEXT("Height  %d m"), FMath::RoundToInt32(Hover.HeightMetres)));

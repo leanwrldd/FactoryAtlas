@@ -51,6 +51,8 @@ float type = fmod(floor(B.y / 16.0), 1024.0);
 float st = StatusMode > 0.5 ? 1.0 : 0.0;
 float circle = (st < 0.5 && abs(type - 1021.0) < 0.5) ? 1.0 : 0.0;
 float marker = (st < 0.5 && type > 980.5 && type < 1017.5) ? 1.0 : 0.0;
+// A foundation's pattern (1019): its paint bits are a pattern atlas cell, and it keeps the height filter.
+float pat = (st < 0.5 && abs(type - 1019.0) < 0.5) ? 1.0 : 0.0;
 float unit = circle > 0.5 ? 0.4 : 0.1;
 float ppm = abs(S.x) / MapMetres;
 float2 bh = max(float2(hx, hy) * 0.1 * ppm, 0.5);
@@ -62,7 +64,7 @@ float4 tc = Pal.SampleLevel(PalSampler, float2((type + 0.5) / 1024.0, 0.25), 0.0
 float4 pc = Pal.SampleLevel(PalSampler, float2((paint + 0.5) / 1024.0, 0.75), 0.0);
 float4 sc = Pal.SampleLevel(PalSampler, float2((980.0 + paint + 0.5) / 1024.0, 0.25), 0.0);
 float lit = st < 0.5 ? 1.0 : ((paint > 0.5 && (paint > 2.5 || min(bh.x, bh.y) >= SR)) ? 1.0 : 0.0);
-float vis = (lit > 0.5 && tc.a > 0.5 && (type > 980.5 || (zv >= ZMin && zv <= ZMax))) ? 1.0 : 0.0;
+float vis = (lit > 0.5 && tc.a > 0.5 && ((type > 980.5 && pat < 0.5) || (zv >= ZMin && zv <= ZMax))) ? 1.0 : 0.0;
 float3 color = st > 0.5 ? sc.rgb : ((PaintMode > 0.5 && paint > 0.5 && type < 980.5) ? pc.rgb : tc.rgb);
 float hollow = marker * fmod(paint, 2.0);
 // Path pieces (belts, pipes, rails, roads, wires) have palette alpha 200 rather than 255; see RebuildPalette.
@@ -87,14 +89,17 @@ CODE_COLOR_RG = DECODE + "return color.rg;"
 CODE_COLOR_B = DECODE + "return float2(color.b, circle + (marker + st) * (2.0 + hollow) - path);"
 # The type whose silhouette to cut the box to. A highlight (1023) or blocked (1018) overlay carries its building's
 # type in the height bits instead, since those ignore the height filter; see AsOverlay in AtlasTypes.h.
+# The second value is a pattern record's atlas cell, 0 for everything else.
 CODE_SHAPE = DECODE + """
 float overlay = (abs(type - 1023.0) < 0.5 || abs(type - 1018.0) < 0.5) ? 1.0 : 0.0;
-return float2(overlay > 0.5 ? zv : type, 0.0);
+return float2(overlay > 0.5 ? zv : type, pat > 0.5 ? paint : 0.0);
 """
 
 # Shape atlas layout, matching AtlasTypes.h: ShapeCell, ShapePad, ShapeInner, ShapeCellsPerRow, ShapeAtlasPixels.
 # HALFINNER goes first, since replacing INNER would otherwise eat it.
-SHAPE = {"HALFINNER": "28.0", "CELL": "64.0", "PAD": "4.0", "INNER": "56.0", "ROW": "32.0", "ATLAS": "2048.0"}
+SHAPE = {"HALFINNER": "28.0", "CELL": "64.0", "PAD": "4.0", "INNER": "56.0", "ROW": "32.0", "ATLAS": "2048.0",
+         # Pattern atlas, matching PatternCellsPerRow and PatternAtlasPixels: the same cells on a smaller sheet.
+         "PCOUNT": "16.0", "PSHEET": "1024.0"}
 
 CODE_COLOR = """
 float3 c = float3(RG.x, RG.y, BA.x);
@@ -119,6 +124,19 @@ if (BA.y < -0.5)
 {
     float2 q = float2(max(abs(L.x) - max(H.x - H.y, 0.0), 0.0), L.y);
     return float4(c, saturate(H.y - length(q) + 0.5) * Opacity);
+}
+// A foundation's pattern, a square on its foundation: one cell of the pattern atlas drawn in the pattern colour.
+// It fades in over a few pixels; any smaller and it would only be noise on the foundation.
+if (T.y > 0.5)
+{
+    float minP = min(H.x, H.y);
+    float2 pd = H - abs(L);
+    float pcov = saturate(pd.x + 0.5) * saturate(pd.y + 0.5);
+    float2 pcell = float2(fmod(T.y, PCOUNT), floor(T.y / PCOUNT));
+    float2 pf = saturate(L / H * 0.5 + 0.5);
+    float2 puv = (pcell * CELL + PAD + pf * INNER) / PSHEET;
+    float pm = Patterns.SampleLevel(PatternsSampler, puv, clamp(log2(HALFINNER / minP), 0.0, 2.0)).r;
+    return float4(c, pm * pcov * saturate((minP - 6.0) / 6.0) * 0.85 * Opacity);
 }
 float2 d = H - abs(L);
 float cov = saturate(d.x + 0.5) * saturate(d.y + 0.5);
@@ -197,6 +215,9 @@ palette = node(unreal.MaterialExpressionTextureObjectParameter, parameter_name="
 # Replaced at runtime by the shape atlas (UAtlasSubsystem::GetShapes). White everywhere means every building is a box.
 shapes = node(unreal.MaterialExpressionTextureObjectParameter, parameter_name="Shapes",
               texture=unreal.load_asset("/Engine/EngineResources/WhiteSquareTexture"))
+# Replaced at runtime by the pattern atlas (UAtlasSubsystem::GetPatterns). Only pattern records read it.
+patterns = node(unreal.MaterialExpressionTextureObjectParameter, parameter_name="Patterns",
+                texture=unreal.load_asset("/Engine/EngineResources/WhiteSquareTexture"))
 vs = {"S": scale, "O": offset, "C": corner, "A": a, "B": b, "ZMin": zmin, "ZMax": zmax, "PaintMode": paint_mode,
       "StatusMode": status_mode, "MapMetres": map_metres, "Pal": palette}
 
@@ -209,7 +230,8 @@ shape = custom("Silhouette type", CODE_SHAPE, Out.CMOT_FLOAT2, vs)
 
 ps_local, ps_half, ps_rg, ps_b, ps_shape = uv(0), uv(1), uv(2), uv(3), uv(4)
 color = custom("Colour and coverage", CODE_COLOR, Out.CMOT_FLOAT4, {"L": ps_local, "H": ps_half, "RG": ps_rg, "BA": ps_b, "T": ps_shape,
-                                                                    "Outlines": outlines, "Opacity": opacity, "Shapes": shapes})
+                                                                    "Outlines": outlines, "Opacity": opacity, "Shapes": shapes,
+                                                                    "Patterns": patterns})
 rgb = node(unreal.MaterialExpressionComponentMask, r=True, g=True, b=True, a=False)
 alpha = node(unreal.MaterialExpressionComponentMask, r=False, g=False, b=False, a=True)
 mel.connect_material_expressions(color, "", rgb, "")

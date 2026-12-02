@@ -30,7 +30,7 @@ standing rather than the roof. Pick the size, zoom and corner on the Settings ta
 
 | | |
 |---|---|
-| **Hover** | name, height and coordinates of any building |
+| **Hover** | name, height and coordinates of any building, plus optional efficiency and clock speed of machines |
 | **Click a machine** | set its clock speed or recipe, or pause it |
 | **Ctrl + right click / Ctrl + left click** | copy a building's settings, then paste them. Drag to paste onto many at once |
 | **Drag from a port** | build belts, pipes, hypertubes and railway. **R** cycles the build mode, **T** the tier |
@@ -66,6 +66,11 @@ Players who join can dismantle, run power lines, change recipes, set clock speed
 belts from the map. The host checks every request and takes any cost from that player's inventory. Placing,
 belts and pipes, upgrades and paint are still single player and host only for now.
 
+When a player hosts, everyone who joins sees the host's whole map, not just the buildings near them. The map
+arrives over the first few seconds after a player opens it, then stays up to date as anyone builds. Buildings
+far from you are shown but can't be clicked until you get near them. A dedicated server can't send its map yet,
+so on one, players only see buildings near where they've been.
+
 Client support is new and hasn't been tested in a real multiplayer game yet. If something goes wrong, please
 let me know.
 
@@ -78,7 +83,8 @@ frame instead of stalling the game.
 
 ## Known limits
 
-- Multiplayer clients only see buildings the game has sent them.
+- On a dedicated server, players only see buildings near where they've been. With a player hosting, the whole map
+  shows, but far buildings can't be clicked until you're near them.
 - Spore flowers and gas pillars show up once you've loaded their part of the world.
 - Walls and other structural pieces are left to the build gun.
 

@@ -61,6 +61,7 @@
 #include "Modules/ModuleManager.h"
 #include "Tasks/Task.h"
 #include "Components/SplineComponent.h"
+#include "FGRadiationSettings.h"
 #include "FGRadioactivitySubsystem.h"
 #include "FGScannableSubsystem.h"
 #include "EngineUtils.h"
@@ -491,6 +492,34 @@ namespace
 		EmitBox(Data.Transform, Type, TypeId, Paint, Sink);
 	}
 
+	/** Foundations, ramps included, are the only buildings whose pattern faces up at the map. */
+	bool ShowsPattern(const FType& Type)
+	{
+		return Type.Category == ECategory::Foundations && Type.Kind == EKind::Box;
+	}
+
+	/**
+	 * A foundation's pattern record: a square on its top, as wide as its shorter side, a height step above it.
+	 * Cell 0 emits nothing unless bAlways, which removal sets: a pattern painted on without any event reaching
+	 * Atlas still has a record to take away, and taking one away that isn't there does nothing.
+	 */
+	template <typename FSink>
+	void EmitPattern(const FTransform& Transform, const FType& Type, int32 Cell, bool bAlways, FSink& Sink)
+	{
+		if (!ShowsPattern(Type) || (Cell == 0 && !bAlways))
+		{
+			return;
+		}
+		const float Half = FMath::Min(Type.Half.X, Type.Half.Y);
+		const FVector Forward = Transform.GetRotation().GetForwardVector();
+		const FVector Center = Transform.TransformPositionNoScale(Type.Center) + FVector(0.0, 0.0, ZStepCm);
+		FVector4f Record;
+		if (EncodeWorld(Center, Half, Half, float(FMath::Atan2(Forward.Y, Forward.X)), PatternType, Cell, Record))
+		{
+			Sink(Record);
+		}
+	}
+
 	void RunJob(FGrid& Grid, TArray<FOp>& Ops, bool bSortEverything)
 	{
 		TArray<TArray<int32>> OpsByCell;
@@ -752,6 +781,13 @@ void UAtlasSubsystem::Deinitialize()
 	}
 	StopRenderExport(true);
 	StopShapes();
+	StopPatterns();
+	if (MirrorTicker.IsValid())
+	{
+		FTSTicker::GetCoreTicker().RemoveTicker(MirrorTicker);
+		MirrorTicker.Reset();
+	}
+	MirrorClients.Reset();
 	StopBuildGunMemory();
 	CancelBeltDrag();
 	SetWiring(Wire.View, false);
@@ -908,11 +944,16 @@ const TArray<FVector4f>& UAtlasSubsystem::GetRadiation(uint32& OutVersion)
 			using FSources = TMap<TObjectPtr<UObject>, FRadioactiveSource>;
 			const FSources& Sources = *SourcesProperty->ContainerPtrToValuePtr<FSources>(Subsystem);
 
-			// The game's own formula (AFGRadioactivitySubsystem::calculateIntensity): amount * decay / (4 pi d^2) * exp(-falloff d).
-			// The falloff is the value the game's header recommends; the circle ends where the intensity falls to DisplayThreshold.
-			constexpr float Falloff = 0.08f;
-			constexpr float DisplayThreshold = 0.05f;
-			const auto Intensity = [](float Strength, float Distance)
+			// The game's own formula (AFGRadioactivitySubsystem::calculateIntensity): amount * decay / (4 pi d^2) * exp(-falloff d),
+			// d in metres. The circle ends where the game stops counting radiation (mMinRadiationThreshold). Both values come from
+			// the game's radiation settings: the header's "around 0.08" falloff is a legacy value, the game now ships 0.0125, which
+			// reaches much further.
+			const UFGRadiationSettings* RadiationSettings = GetDefault<UFGRadiationSettings>();
+			const float Falloff = RadiationSettings ? RadiationSettings->mRadiationFalloffByDistance : 0.0125f;
+			const float DisplayThreshold = RadiationSettings && RadiationSettings->mMinRadiationThreshold > 0.f ? RadiationSettings->mMinRadiationThreshold : 0.2f;
+			// The largest radius a circle record can hold, in metres.
+			constexpr float MaxRadiusMetres = HalfYMax * 10.f * RadiationSizeScale / 100.f;
+			const auto Intensity = [Falloff](float Strength, float Distance)
 			{
 				return Strength / (4.f * UE_PI * Distance * Distance) * FMath::Exp(-Falloff * Distance);
 			};
@@ -929,7 +970,7 @@ const TArray<FVector4f>& UAtlasSubsystem::GetRadiation(uint32& OutVersion)
 						continue;
 					}
 
-					float Low = 1.f, High = 600.f;
+					float Low = 1.f, High = MaxRadiusMetres;
 					for (int32 Step = 0; Step < 20; Step++)
 					{
 						const float Mid = (Low + High) * 0.5f;
@@ -1181,6 +1222,8 @@ void UAtlasSubsystem::SyncModConfig()
 		Config.bHoverLabel = false;
 		Config.bHoverHeight = false;
 		Config.bHoverCoordinates = false;
+		Config.bHoverEfficiency = false;
+		Config.bHoverClock = false;
 		Config.bHighlight = false;
 		Config.bRecipeIcons = false;
 		Config.bStatusLights = false;
@@ -1199,6 +1242,7 @@ void UAtlasSubsystem::SyncModConfig()
 		Config.bRailPorts = false;
 	}
 	const bool bSpoilersChanged = Config.bHideSpoilers != Settings.bHideSpoilers;
+	bPaletteDirty |= Config.bPatterns != Settings.bPatterns; // Patterns show or hide through their palette slot
 	const bool bReadOnlyStarted = (Config.bBasic || Config.bReadOnly) && !(Settings.bBasic || Settings.bReadOnly);
 	Settings = Config;
 	if (bSpoilersChanged)
@@ -1482,6 +1526,32 @@ AFGBuildable* UAtlasSubsystem::FindHoveredActor()
 		}
 	}
 	return nullptr;
+}
+
+bool UAtlasSubsystem::GetHoverMachine(float& OutEfficiency, float& OutClock, float& OutBoost)
+{
+	if (!Hover.bValid || Hover.bMarker)
+	{
+		bMachineHoverResolved = false;
+		MachineHoverActor.Reset();
+		return false;
+	}
+	// Finding the actor walks every building of its class, so do it once per hovered record, not every frame.
+	if (!bMachineHoverResolved || Hover.Source != MachineHoverSource)
+	{
+		MachineHoverSource = Hover.Source;
+		MachineHoverActor = FindHoveredActor();
+		bMachineHoverResolved = true;
+	}
+	const AFGBuildableFactory* Factory = Cast<AFGBuildableFactory>(MachineHoverActor.Get());
+	if (!Factory || !Factory->GetCanChangePotential())
+	{
+		return false;
+	}
+	OutEfficiency = Factory->GetProductivity();
+	OutClock = Factory->GetCurrentPotential();
+	OutBoost = Factory->GetCurrentProductionBoost();
+	return true;
 }
 
 void UAtlasSubsystem::ClearSelection()
@@ -2247,23 +2317,27 @@ int32 UAtlasSubsystem::PaintFor(const FFactoryCustomizationData& Data)
 		Linear = GameState->GetBuildingColorDataForSlot(uint8(Slot)).PrimaryColor;
 	}
 
-	const FColor Color = Linear.ToFColor(true);
-	int32 Index = 0;
-	if (const int32* Existing = PaintIndex.Find(Color))
-	{
-		Index = *Existing;
-	}
-	else if (PaintColors.Num() < MaxPaints)
-	{
-		Index = PaintColors.Add(Color);
-		PaintIndex.Add(Color, Index);
-		bPaletteDirty = true;
-	}
-
+	const int32 Index = PaintIndexFor(Linear.ToFColor(true));
 	if (!bCustom)
 	{
 		SwatchIndex.Add(Swatch, Index);
 	}
+	return Index;
+}
+
+int32 UAtlasSubsystem::PaintIndexFor(FColor Color)
+{
+	if (const int32* Existing = PaintIndex.Find(Color))
+	{
+		return *Existing;
+	}
+	if (PaintColors.Num() >= MaxPaints)
+	{
+		return 0;
+	}
+	const int32 Index = PaintColors.Add(Color);
+	PaintIndex.Add(Color, Index);
+	bPaletteDirty = true;
 	return Index;
 }
 
@@ -2275,6 +2349,10 @@ void UAtlasSubsystem::OnMapOpened()
 	if (bPaintMode && bScanned && FPlatformTime::Seconds() - LastScanSeconds > PaintRefreshSeconds)
 	{
 		bWantsRescan = true;
+	}
+	if (bPaintMode && Mirror.bActive)
+	{
+		RequestMirror(true); // The host's paint, not this client's
 	}
 }
 
@@ -2298,6 +2376,7 @@ void UAtlasSubsystem::OnMapClosed(EView View)
 
 void UAtlasSubsystem::EnsureScanned()
 {
+	RequestMirror(false);
 	if (ScanState.bActive)
 	{
 		StepScan(ScanStepSeconds);
@@ -2339,7 +2418,10 @@ void UAtlasSubsystem::StartScan()
 	ScanState.bActive = true;
 	ScanState.StartSeconds = FPlatformTime::Seconds();
 	bWantsRescan = false;
-	PendingOps.Reset();
+	if (!Mirror.bActive)
+	{
+		PendingOps.Reset(); // The scan sees them. A mirrored grid's queue holds the host's changes, which it doesn't.
+	}
 	for (FType& Type : Types)
 	{
 		Type.Count = 0;
@@ -2407,6 +2489,7 @@ bool UAtlasSubsystem::StepScan(double BudgetSeconds)
 			const int32 TypeId = TypeFor(Buildable->GetClass());
 			FType& Type = Types[TypeId];
 			EmitActor(Buildable, Type, TypeId, PaintFor(Buildable->GetCustomizationData_Native()), Sink);
+			EmitPattern(Buildable->GetActorTransform(), Type, PatternCellFor(Buildable->GetCustomizationData_Native()), false, Sink);
 			Type.Count++;
 			ScanState.ActorCount++;
 			if (AFGBuildableManufacturer* Manufacturer = Cast<AFGBuildableManufacturer>(Buildable))
@@ -2440,6 +2523,7 @@ bool UAtlasSubsystem::StepScan(double BudgetSeconds)
 			{
 				FType& Type = Types[TypeId];
 				EmitLightweight(Data, Type, TypeId, PaintFor(Data.CustomizationData), Sink);
+				EmitPattern(Data.Transform, Type, PatternCellFor(Data.CustomizationData), false, Sink);
 				Type.Count++;
 				ScanState.InstanceCount++;
 			}
@@ -2491,6 +2575,14 @@ void UAtlasSubsystem::FinishScan()
 	UE_LOG(LogFactoryAtlas, Display, TEXT("Scanned %lld actors and %lld lightweight buildings (%d types, %d paints, %d stress): %.2f ms of work over %d frames, %.0f ms in all%s"),
 		ScanState.ActorCount, ScanState.InstanceCount, Types.Num(), PaintColors.Num() - 1, Stress, ScanState.WorkSeconds * 1000.0, ScanState.Steps,
 		(LastScanSeconds - ScanState.StartSeconds) * 1000.0, ScanState.bDisturbed ? TEXT("; buildings changed meanwhile, scanning again") : TEXT(""));
+	if (Mirror.bActive)
+	{
+		// The grid holds the host's records. The scan still keeps what the client has of its own up to date: the
+		// machines, the status lights, the buildings a pick can find.
+		ApplyMirrorCounts();
+		ScanState = FScanState();
+		return;
+	}
 	if (ScanState.bDisturbed)
 	{
 		bWantsRescan = true;
@@ -2527,6 +2619,12 @@ void UAtlasSubsystem::FinishJob()
 	{
 		Grid = MoveTemp(PendingGrid);
 		PendingGrid.Reset();
+		// A rescan picks up repaints, which raise no event. Clients that asked for that get a new copy.
+		for (FMirrorClient& Client : MirrorClients)
+		{
+			Client.bNeedsSnapshot |= Client.bRefreshAsked;
+			Client.bRefreshAsked = false;
+		}
 	}
 	GridChanges++;
 	bMenuDirty = true;
@@ -2548,6 +2646,7 @@ void UAtlasSubsystem::Pump(bool bStatusLights)
 	{
 		FinishJob();
 	}
+	TryApplyMirror();
 	if (!bJobActive && !PendingOps.IsEmpty())
 	{
 		LaunchJob(nullptr);
@@ -2613,12 +2712,18 @@ void UAtlasSubsystem::QueueActor(AFGBuildable* Buildable, bool bAdded)
 		}
 	}
 
-	const int32 TypeId = TypeFor(Buildable->GetClass());
-	FType& Type = Types[TypeId];
-	auto Sink = [this, bAdded](const FVector4f& Record) { PendingOps.Add({ Record, bAdded }); };
-	EmitActor(Buildable, Type, TypeId, bAdded ? PaintFor(Buildable->GetCustomizationData_Native()) : 0, Sink);
-	Type.Count = FMath::Max(0, Type.Count + (bAdded ? 1 : -1));
-	bMenuDirty = true;
+	// A mirrored grid holds the host's records, and the host sends its changes. On a client, this one only means the
+	// game sent or took back a building as the player came near or went away.
+	if (!Mirror.bActive)
+	{
+		const int32 TypeId = TypeFor(Buildable->GetClass());
+		FType& Type = Types[TypeId];
+		auto Sink = [this, bAdded](const FVector4f& Record) { QueueOp(Record, bAdded); };
+		EmitActor(Buildable, Type, TypeId, bAdded ? PaintFor(Buildable->GetCustomizationData_Native()) : 0, Sink);
+		EmitPattern(Buildable->GetActorTransform(), Type, bAdded ? PatternCellFor(Buildable->GetCustomizationData_Native()) : 0, !bAdded, Sink);
+		Type.Count = FMath::Max(0, Type.Count + (bAdded ? 1 : -1));
+		bMenuDirty = true;
+	}
 	if (AFGBuildableManufacturer* Manufacturer = Cast<AFGBuildableManufacturer>(Buildable))
 	{
 		if (bAdded)
@@ -2668,11 +2773,16 @@ void UAtlasSubsystem::HandleLightweight(UClass* Class, const FRuntimeBuildableIn
 		ScanState.bDisturbed |= ScanState.bActive && !bScanned;
 		return;
 	}
+	if (Mirror.bActive)
+	{
+		return; // The host sends its changes
+	}
 
 	const int32 TypeId = TypeFor(Class);
 	FType& Type = Types[TypeId];
-	auto Sink = [this, bAdded](const FVector4f& Record) { PendingOps.Add({ Record, bAdded }); };
+	auto Sink = [this, bAdded](const FVector4f& Record) { QueueOp(Record, bAdded); };
 	EmitLightweight(Data, Type, TypeId, bAdded ? PaintFor(Data.CustomizationData) : 0, Sink);
+	EmitPattern(Data.Transform, Type, bAdded ? PatternCellFor(Data.CustomizationData) : 0, !bAdded, Sink);
 	Type.Count = FMath::Max(0, Type.Count + (bAdded ? 1 : -1));
 	bMenuDirty = true;
 
@@ -2680,6 +2790,33 @@ void UAtlasSubsystem::HandleLightweight(UClass* Class, const FRuntimeBuildableIn
 	{
 		Pump();
 	}
+}
+
+void UAtlasSubsystem::RepaintLightweight(AFGLightweightBuildableSubsystem* Lightweights, UClass* Class, int32 Index, TFunctionRef<void()> Apply)
+{
+	const FRuntimeBuildableInstanceData* Live = (bScanned && Lightweights && Class && Index != INDEX_NONE)
+		? Lightweights->GetRuntimeDataForBuildableClassAndIndex(Class, Index) : nullptr;
+	if (!Live || !Live->IsValidOnLoad())
+	{
+		Apply();
+		return;
+	}
+
+	// The old records are found again from the old data, so it is kept before the game overwrites it.
+	FRuntimeBuildableInstanceData Before;
+	Before.Transform = Live->Transform;
+	Before.CustomizationData = Live->CustomizationData;
+	Before.TypeSpecificData = Live->TypeSpecificData;
+	Apply();
+
+	// Pointers into the instance list may not survive the call, so the instance is looked up again.
+	const FRuntimeBuildableInstanceData* After = Lightweights->GetRuntimeDataForBuildableClassAndIndex(Class, Index);
+	if (!After || After->CustomizationData == Before.CustomizationData)
+	{
+		return; // Nothing the map draws changed, which is most calls
+	}
+	HandleLightweight(Class, Before, false);
+	HandleLightweight(Class, *After, true);
 }
 
 UClass* UAtlasSubsystem::CurrentRecipeOf(const AFGBuildableManufacturer* Machine)
@@ -2892,6 +3029,9 @@ void UAtlasSubsystem::RebuildPalette()
 		PaletteData[StatusColorFirst - 1 + Code] = StatusLightColor(EStatusLight(Code));
 	}
 	PaletteData[BlockedType] = FColor(235, 64, 52);
+	// The colour patterns are drawn in. They hide with foundations, but not with a single foundation type: the
+	// record has room for its pattern or its type, not both.
+	PaletteData[PatternType] = FColor(236, 239, 244, Settings.bPatterns && !IsCategoryHidden(ECategory::Foundations) ? 255 : 0);
 	PaletteBuilds++;
 	for (int32 i = 1; i < PaintColors.Num(); i++)
 	{
@@ -3104,7 +3244,7 @@ void UAtlasSubsystem::StartExport()
 					{
 						const FDecoded Record(Packed);
 						FColor Color = Colors[Record.Type];
-						if (Color.A == 0 || Record.Z < ZLow || Record.Z > ZHigh)
+						if (Color.A == 0 || Record.Type == PatternType || Record.Z < ZLow || Record.Z > ZHigh)
 						{
 							continue;
 						}

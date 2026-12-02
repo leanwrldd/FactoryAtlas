@@ -104,6 +104,10 @@ UAtlasModConfig::UAtlasModConfig(const FObjectInitializer& ObjectInitializer)
 		TEXT("Adds the hovered building's height to its label."), Defaults.bHoverHeight);
 	AddBool(Hover, TEXT("Coordinates"), TEXT("Show coordinates"),
 		TEXT("Adds the hovered building's coordinates to its label."), Defaults.bHoverCoordinates);
+	AddBool(Hover, TEXT("Efficiency"), TEXT("Show efficiency"),
+		TEXT("Adds the hovered machine's efficiency, how much of the time it is producing, to its label."), Defaults.bHoverEfficiency);
+	AddBool(Hover, TEXT("Clock"), TEXT("Show clock speed"),
+		TEXT("Adds the hovered machine's clock speed, and its Somersloop boost if it has one, to its label."), Defaults.bHoverClock);
 	AddBool(Hover, TEXT("Highlight"), TEXT("Highlight hovered building"),
 		TEXT("Outlines the building under the cursor."), Defaults.bHighlight);
 
@@ -112,6 +116,8 @@ UAtlasModConfig::UAtlasModConfig(const FObjectInitializer& ObjectInitializer)
 		TEXT("Draws an outline around every building."), Defaults.bOutlines);
 	AddBool(Map, TEXT("RecipeIcons"), TEXT("Recipe icons when zoomed in"),
 		TEXT("Shows what each production building makes once the map is zoomed in far enough."), Defaults.bRecipeIcons);
+	AddBool(Map, TEXT("Patterns"), TEXT("Foundation patterns"),
+		TEXT("Draws the patterns painted on foundations once the map is zoomed in far enough."), Defaults.bPatterns);
 	AddBool(Map, TEXT("StatusLights"), TEXT("Status lights when zoomed in"),
 		TEXT("A light in each machine's corner once the map is zoomed in far enough: green producing, purple overclocked, yellow standby, red error."),
 		Defaults.bStatusLights);
@@ -165,11 +171,14 @@ bool UAtlasModConfig::Read(const UObject* WorldContext, Atlas::FSettings& Settin
 	ReadBool(Hover, TEXT("Label"), Settings.bHoverLabel);
 	ReadBool(Hover, TEXT("Height"), Settings.bHoverHeight);
 	ReadBool(Hover, TEXT("Coordinates"), Settings.bHoverCoordinates);
+	ReadBool(Hover, TEXT("Efficiency"), Settings.bHoverEfficiency);
+	ReadBool(Hover, TEXT("Clock"), Settings.bHoverClock);
 	ReadBool(Hover, TEXT("Highlight"), Settings.bHighlight);
 
 	const UConfigPropertySection* Map = Cast<UConfigPropertySection>(Root->SectionProperties.FindRef(TEXT("Map")));
 	ReadBool(Map, TEXT("Outlines"), Settings.bOutlines);
 	ReadBool(Map, TEXT("RecipeIcons"), Settings.bRecipeIcons);
+	ReadBool(Map, TEXT("Patterns"), Settings.bPatterns);
 	ReadBool(Map, TEXT("StatusLights"), Settings.bStatusLights);
 	ReadBool(Map, TEXT("HideSpoilers"), Settings.bHideSpoilers);
 

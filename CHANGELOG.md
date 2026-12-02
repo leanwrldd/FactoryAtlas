@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.10.0
+
+**Multiplayer: the whole map for everyone**
+- When a player hosts, everyone who joins sees the host's whole map, not just the buildings near them. It arrives
+  over the first few seconds after the map is opened, then stays up to date as anyone builds.
+- Buildings far from you are shown but can't be clicked until you get near them.
+- A dedicated server can't send its map yet, so on one, players still only see buildings near where they've been.
+- Host and players need the same version of Atlas.
+
+**Foundation patterns**
+- Patterns painted on foundations show on the map once you zoom in far enough, in the pattern's color and turned
+  the way they are in the world. Floors above and machines standing on them still cover them.
+- Mods > Atlas > Foundation patterns turns them off.
+
+**Hover**
+- Two new hover settings: a machine's efficiency, and its clock speed with its Somersloop boost if it has one.
+  Both are off by default.
+
+**Fixes**
+- Repainting with the paint gun shows on the map straight away, without the map scanning the world again.
+
 ## 0.9.0
 
 **Reversing belts**

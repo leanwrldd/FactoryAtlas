@@ -104,3 +104,78 @@ void UAtlasRemoteCallObject::Client_Result_Implementation(const FString& Text, b
 		}
 	}
 }
+
+void UAtlasRemoteCallObject::Server_RequestMap_Implementation(bool bRefresh)
+{
+	UWorld* World = GetWorld();
+	UAtlasSubsystem* Atlas = World ? World->GetSubsystem<UAtlasSubsystem>() : nullptr;
+	if (Atlas && GetOwnerPlayerController())
+	{
+		Atlas->AddMirrorClient(this, bRefresh);
+	}
+}
+
+namespace
+{
+	UAtlasSubsystem* ClientAtlas(const UObject* Rco)
+	{
+		UWorld* World = Rco->GetWorld();
+		return World ? World->GetSubsystem<UAtlasSubsystem>() : nullptr;
+	}
+}
+
+void UAtlasRemoteCallObject::Client_MapTypes_Implementation(int32 First, const TArray<FString>& Paths)
+{
+	if (UAtlasSubsystem* Atlas = ClientAtlas(this))
+	{
+		Atlas->OnMirrorTypes(First, Paths);
+	}
+}
+
+void UAtlasRemoteCallObject::Client_MapPaints_Implementation(int32 First, const TArray<FColor>& Colors)
+{
+	if (UAtlasSubsystem* Atlas = ClientAtlas(this))
+	{
+		Atlas->OnMirrorPaints(First, Colors);
+	}
+}
+
+void UAtlasRemoteCallObject::Client_MapPatterns_Implementation(const TArray<FAtlasMirrorPattern>& Patterns)
+{
+	if (UAtlasSubsystem* Atlas = ClientAtlas(this))
+	{
+		Atlas->OnMirrorPatterns(Patterns);
+	}
+}
+
+void UAtlasRemoteCallObject::Client_MapBegin_Implementation(int32 Serial, const TArray<int32>& Counts)
+{
+	if (UAtlasSubsystem* Atlas = ClientAtlas(this))
+	{
+		Atlas->OnMirrorBegin(Serial, Counts);
+	}
+}
+
+void UAtlasRemoteCallObject::Client_MapChunk_Implementation(int32 Serial, const TArray<uint8>& Data, int32 Count)
+{
+	if (UAtlasSubsystem* Atlas = ClientAtlas(this))
+	{
+		Atlas->OnMirrorChunk(Serial, Data, Count);
+	}
+}
+
+void UAtlasRemoteCallObject::Client_MapEnd_Implementation(int32 Serial)
+{
+	if (UAtlasSubsystem* Atlas = ClientAtlas(this))
+	{
+		Atlas->OnMirrorEnd(Serial);
+	}
+}
+
+void UAtlasRemoteCallObject::Client_MapOps_Implementation(const TArray<uint8>& Data, int32 Count, const TArray<FIntPoint>& Counts)
+{
+	if (UAtlasSubsystem* Atlas = ClientAtlas(this))
+	{
+		Atlas->OnMirrorOps(Data, Count, Counts);
+	}
+}

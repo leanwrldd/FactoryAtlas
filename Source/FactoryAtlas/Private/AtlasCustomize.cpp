@@ -459,13 +459,8 @@ bool UAtlasSubsystem::ApplySelectedCustomization(const FFactoryCustomizationData
 		{
 			return false;
 		}
-		// Repaints raise no event, so the map record is swapped by hand: out with the old paint, in with the new.
-		HandleLightweight(Class, *Live, false);
+		// The hook on SetCustomizationDataOnInstance (FactoryAtlas.cpp) swaps the map records, as for any repaint.
 		Lightweights->SetCustomizationDataOnInstance(Class, Data, int32(Live - Instances->GetData()));
-		if (const FRuntimeBuildableInstanceData* Updated = SelectedLightweight.ResolveBuildableInstanceData())
-		{
-			HandleLightweight(Class, *Updated, true);
-		}
 		return true;
 	}
 
