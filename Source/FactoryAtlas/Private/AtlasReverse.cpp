@@ -1,9 +1,8 @@
 // Reversing a belt from the map. The game has no reverse of its own, so everything on the run is rebuilt where it
 // stands with its flow turned round: a belt gets its spline backwards, a lift gets its two ends swapped, and a splitter
-// or merger is swapped for the building that is its mirror (a splitter for a merger and back), turned so its ports land
-// where the old ones were. Belts and lifts keep their class, so the same tier and recipe, and cost nothing and give
-// nothing back; a swapped splitter or merger costs the difference between the two recipes. Paint carries over. Items
-// that were on the run go to the player's inventory, as dismantling does.
+// or merger on a manifold's line is turned half a turn in place, so it still splits or merges and the belts off its
+// sides stay as they are. Everything keeps its class, so the same tier and recipe, at no cost and nothing back. Paint
+// carries over. Items that were on the run go to the player's inventory, as dismantling does.
 //
 // Everything joined inside the run stays joined. Where the run meets a machine it can't stay on it: a machine's output
 // can't feed the run's output. So each end is joined to whatever free port of the right way round sits in the same
@@ -41,6 +40,7 @@
 #include "FGRecipe.h"
 #include "FGRecipeManager.h"
 #include "ItemAmount.h"
+#include "TimerManager.h"
 #include "Resources/FGBuildingDescriptor.h"
 #include "Resources/FGItemDescriptor.h"
 #include "UObject/UObjectHash.h"
@@ -102,6 +102,33 @@ namespace AtlasReverseDetail
 			|| (A == EFactoryConnectionDirection::FCD_OUTPUT && B == EFactoryConnectionDirection::FCD_INPUT);
 	}
 
+	/**
+	 * The port on the far side of a splitter or merger from this one, if items run straight through between the two,
+	 * in at one and out at the other, level: a manifold's line. Side ports, which both go the same way, have none.
+	 */
+	UFGFactoryConnectionComponent* LineAcross(const UFGFactoryConnectionComponent* Port)
+	{
+		const AActor* Owner = Port ? Port->GetOwner() : nullptr;
+		if (!Owner || FMath::Abs(Port->GetForwardVector().Z) > 0.5)
+		{
+			return nullptr;
+		}
+		TArray<UFGFactoryConnectionComponent*> Found;
+		Ports(Owner, Found);
+		UFGFactoryConnectionComponent* Best = nullptr;
+		double BestDot = -0.9;
+		for (UFGFactoryConnectionComponent* Other : Found)
+		{
+			const double Dot = Other && Other != Port ? FVector::DotProduct(Other->GetForwardVector(), Port->GetForwardVector()) : 1.0;
+			if (Dot < BestDot)
+			{
+				BestDot = Dot;
+				Best = Other;
+			}
+		}
+		return Best && Opposite(Port->GetDirection(), Best->GetDirection()) ? Best : nullptr;
+	}
+
 	/** A port as a building lays it out: where it sits on the building, which way it faces, which way items go. */
 	struct FReversePortShape
 	{
@@ -120,176 +147,10 @@ namespace AtlasReverseDetail
 		}
 	}
 
-	/**
-	 * The ports a class builds with. One standing in the world is the surest; otherwise the class's own templates, the
-	 * blueprint's components first, as the game's splitters and mergers make their ports there.
-	 */
-	bool ClassShape(UWorld* World, UClass* Class, TArray<FReversePortShape>& Out)
-	{
-		Out.Reset();
-		for (TActorIterator<AFGBuildableConveyorAttachment> It(World, Class); It; ++It)
-		{
-			if (It->GetClass() == Class && !It->IsActorBeingDestroyed())
-			{
-				LiveShape(*It, Out);
-				if (!Out.IsEmpty())
-				{
-					return true;
-				}
-			}
-		}
-		for (UClass* At = Class; At; At = At->GetSuperClass())
-		{
-			const UBlueprintGeneratedClass* Blueprint = Cast<UBlueprintGeneratedClass>(At);
-			const USimpleConstructionScript* Script = Blueprint ? Blueprint->SimpleConstructionScript.Get() : nullptr;
-			if (!Script)
-			{
-				continue;
-			}
-			const TArray<USCS_Node*> Nodes = Script->GetAllNodes();
-			TMap<const USCS_Node*, const USCS_Node*> Parents;
-			for (const USCS_Node* Node : Nodes)
-			{
-				if (!Node)
-				{
-					continue;
-				}
-				for (const USCS_Node* Child : Node->GetChildNodes())
-				{
-					Parents.Add(Child, Node);
-				}
-			}
-			const TArray<USCS_Node*>& Roots = Script->GetRootNodes();
-			for (const USCS_Node* Node : Nodes)
-			{
-				const UFGFactoryConnectionComponent* Template = Node ? Cast<UFGFactoryConnectionComponent>(Node->ComponentTemplate) : nullptr;
-				const EFactoryConnectionDirection Direction = Template ? Template->GetDirection() : EFactoryConnectionDirection::FCD_SNAP_ONLY;
-				if (Direction != EFactoryConnectionDirection::FCD_INPUT && Direction != EFactoryConnectionDirection::FCD_OUTPUT)
-				{
-					continue;
-				}
-				// Up through the components it hangs off; the root's own place becomes the actor's, so it stops there.
-				FTransform Relative = Template->GetRelativeTransform();
-				for (const USCS_Node* const* Parent = Parents.Find(Node); Parent && !Roots.Contains(const_cast<USCS_Node*>(*Parent)); Parent = Parents.Find(*Parent))
-				{
-					if (const USceneComponent* Scene = Cast<USceneComponent>((*Parent)->ComponentTemplate))
-					{
-						Relative = Relative * Scene->GetRelativeTransform();
-					}
-				}
-				Out.Add({ Relative, Direction });
-			}
-		}
-		if (Out.IsEmpty())
-		{
-			ForEachObjectWithOuter(Class->GetDefaultObject(), [&Out](UObject* Object)
-			{
-				const UFGFactoryConnectionComponent* Native = Cast<UFGFactoryConnectionComponent>(Object);
-				if (Native && (Native->GetDirection() == EFactoryConnectionDirection::FCD_INPUT || Native->GetDirection() == EFactoryConnectionDirection::FCD_OUTPUT))
-				{
-					Out.Add({ Native->GetRelativeTransform(), Native->GetDirection() });
-				}
-			}, false);
-		}
-		return !Out.IsEmpty();
-	}
-
-	/**
-	 * Turns a building with the New layout on the Old one's spot until every old port has a new one in its place, facing
-	 * the same way with items going the other way. Half a turn first, as a merger is a splitter turned round.
-	 */
-	bool FitMirror(const TArray<FReversePortShape>& Old, const FTransform& OldPlace, const TArray<FReversePortShape>& New, FTransform& OutPlace)
-	{
-		if (Old.Num() != New.Num() || Old.IsEmpty())
-		{
-			return false;
-		}
-		for (const double Yaw : { 180.0, 0.0, 90.0, 270.0 })
-		{
-			const FTransform Place(OldPlace.GetRotation() * FQuat(FVector::UpVector, FMath::DegreesToRadians(Yaw)), OldPlace.GetLocation());
-			TArray<bool> Used;
-			Used.Init(false, New.Num());
-			bool bAll = true;
-			for (const FReversePortShape& Was : Old)
-			{
-				const FTransform WasWorld = Was.Relative * OldPlace;
-				int32 Match = INDEX_NONE;
-				for (int32 Index = 0; Index < New.Num() && Match == INDEX_NONE; Index++)
-				{
-					const FTransform Now = New[Index].Relative * Place;
-					if (!Used[Index] && Opposite(Was.Direction, New[Index].Direction)
-						&& FVector::Dist(Now.GetLocation(), WasWorld.GetLocation()) <= PortToleranceCm
-						&& FVector::DotProduct(Now.GetRotation().GetForwardVector(), WasWorld.GetRotation().GetForwardVector()) > 0.9)
-					{
-						Match = Index;
-					}
-				}
-				if (Match == INDEX_NONE)
-				{
-					bAll = false;
-					break;
-				}
-				Used[Match] = true;
-			}
-			if (bAll)
-			{
-				OutPlace = Place;
-				return true;
-			}
-		}
-		return false;
-	}
-
 	/** An attachment that keeps settings a plain one doesn't: a smart or programmable splitter's rules, a priority merger's order. */
 	bool HasSettings(const UClass* Class)
 	{
 		return Class->IsChildOf<AFGBuildableSplitterSmart>() || Class->IsChildOf<AFGBuildableMergerPriority>();
-	}
-
-	struct FReverseAttachmentChoice
-	{
-		UClass* Class = nullptr;
-		TSubclassOf<UFGRecipe> Recipe;
-		TArray<FReversePortShape> Shape;
-	};
-
-	/** The unlocked splitters, mergers and other conveyor attachments, plain ones first. */
-	TArray<FReverseAttachmentChoice> UnlockedAttachments(UWorld* World)
-	{
-		TArray<FReverseAttachmentChoice> Out;
-		AFGRecipeManager* Recipes = World ? AFGRecipeManager::Get(World) : nullptr;
-		if (!Recipes)
-		{
-			return Out;
-		}
-		for (const TSubclassOf<UFGRecipe>& Recipe : Recipes->GetAllAvailableRecipes())
-		{
-			const TArray<FItemAmount> Products = UFGRecipe::GetProducts(Recipe);
-			if (Products.IsEmpty() || !Products[0].ItemClass || !Products[0].ItemClass->IsChildOf(UFGBuildingDescriptor::StaticClass()))
-			{
-				continue;
-			}
-			UClass* Buildable = UFGBuildingDescriptor::GetBuildableClass(TSubclassOf<UFGBuildingDescriptor>(Products[0].ItemClass));
-			if (!Buildable || !Buildable->IsChildOf<AFGBuildableConveyorAttachment>()
-				|| Out.ContainsByPredicate([Buildable](const FReverseAttachmentChoice& Other) { return Other.Class == Buildable; }))
-			{
-				continue;
-			}
-			FReverseAttachmentChoice Choice;
-			Choice.Class = Buildable;
-			Choice.Recipe = Recipe;
-			if (ClassShape(World, Buildable, Choice.Shape))
-			{
-				Out.Add(MoveTemp(Choice));
-			}
-		}
-		Out.StableSort([](const FReverseAttachmentChoice& A, const FReverseAttachmentChoice& B) { return !HasSettings(A.Class) && HasSettings(B.Class); });
-		return Out;
-	}
-
-	FString ItemName(UClass* Item)
-	{
-		return UFGItemDescriptor::GetItemName(TSubclassOf<UFGItemDescriptor>(Item)).ToString();
 	}
 
 	FString BuildingName(const AActor* Actor)
@@ -317,6 +178,8 @@ namespace AtlasReverseDetail
 		TArray<UFGFactoryConnectionComponent*> OldPorts;
 		TArray<FVector> PortAt;
 		TArray<EFactoryConnectionDirection> PortDirection;
+		// For a splitter or merger, which ports change direction: the two on the line, not the ones off its sides.
+		TArray<bool> Flips;
 		// The new port in each old one's place. A conveyor's are known once spawned, an attachment's once finished.
 		TArray<UFGFactoryConnectionComponent*> NewPorts;
 		AFGBuildable* New = nullptr;
@@ -432,7 +295,14 @@ namespace AtlasReverseDetail
 		return true;
 	}
 
-	/** The new attachment's port in each old one's place, items going the other way. */
+	/** Whether a port going Now fits in place of the old one at Index: the other way on the line, the same way off its sides. */
+	bool FitsDirection(const FReversePlan& Plan, int32 Index, EFactoryConnectionDirection Now)
+	{
+		const EFactoryConnectionDirection Was = Plan.PortDirection[Index];
+		return Plan.Flips.IsValidIndex(Index) && !Plan.Flips[Index] ? Was == Now : Opposite(Was, Now);
+	}
+
+	/** The new attachment's port in each old one's place, going the way that place now needs. */
 	void FindAttachmentPorts(FReversePlan& Plan)
 	{
 		TArray<UFGFactoryConnectionComponent*> Found;
@@ -442,7 +312,7 @@ namespace AtlasReverseDetail
 		{
 			for (UFGFactoryConnectionComponent* Port : Found)
 			{
-				if (Opposite(Plan.PortDirection[Index], Port->GetDirection()) && !Plan.NewPorts.Contains(Port)
+				if (FitsDirection(Plan, Index, Port->GetDirection()) && !Plan.NewPorts.Contains(Port)
 					&& FVector::Dist(Port->GetComponentLocation(), Plan.PortAt[Index]) <= PortToleranceCm)
 				{
 					Plan.NewPorts[Index] = Port;
@@ -466,21 +336,61 @@ namespace AtlasReverseDetail
 		return true;
 	}
 
-	/** "2 Iron Rod and 1 more", largest first. */
-	FString ListItems(TArray<TPair<UClass*, int32>> Items)
+	/**
+	 * A splitter or merger on a manifold's line, turned half a turn in place: the same building, its line's input and
+	 * output swapped end for end, its side ports still going the way they did so the belts off them stay as they are.
+	 * Plan's ports must already be read. False if it has no level line through it, or turned round its ports don't land
+	 * back on the old places.
+	 */
+	bool PlanAttachment(AFGBuildable* Attachment, FReversePlan& Plan)
 	{
-		Items.Sort([](const TPair<UClass*, int32>& A, const TPair<UClass*, int32>& B) { return A.Value > B.Value; });
-		TArray<FString> Parts;
-		for (int32 Index = 0; Index < Items.Num() && Index < 3; Index++)
+		Plan.Flips.Init(false, Plan.OldPorts.Num());
+		FVector Pivot = FVector::ZeroVector;
+		int32 OnLine = 0;
+		for (int32 Index = 0; Index < Plan.OldPorts.Num(); Index++)
 		{
-			Parts.Add(FString::Printf(TEXT("%d %s"), Items[Index].Value, *ItemName(Items[Index].Key)));
+			if (LineAcross(Plan.OldPorts[Index]))
+			{
+				Plan.Flips[Index] = true;
+				Pivot += Plan.PortAt[Index];
+				OnLine++;
+			}
 		}
-		FString Text = FString::Join(Parts, TEXT(", "));
-		if (Items.Num() > 3)
+		if (OnLine != 2)
 		{
-			Text += FString::Printf(TEXT(" and %d more"), Items.Num() - 3);
+			return false;
 		}
-		return Text;
+		Pivot /= 2.0;
+		const FTransform Old = Attachment->GetActorTransform();
+		const FQuat Half(Old.GetRotation().GetUpVector(), PI);
+		Plan.Transform = FTransform(Half * Old.GetRotation(), Pivot + Half.RotateVector(Old.GetLocation() - Pivot));
+
+		// Each old port needs one of the building's own ports in its place after the turn, going the way it now must.
+		TArray<FReversePortShape> Shape;
+		LiveShape(Attachment, Shape);
+		TArray<bool> Used;
+		Used.Init(false, Shape.Num());
+		for (int32 Index = 0; Index < Plan.OldPorts.Num(); Index++)
+		{
+			const FVector WasFacing = Plan.OldPorts[Index]->GetForwardVector();
+			int32 Match = INDEX_NONE;
+			for (int32 At = 0; At < Shape.Num() && Match == INDEX_NONE; At++)
+			{
+				const FTransform Now = Shape[At].Relative * Plan.Transform;
+				if (!Used[At] && FitsDirection(Plan, Index, Shape[At].Direction)
+					&& FVector::Dist(Now.GetLocation(), Plan.PortAt[Index]) <= PortToleranceCm
+					&& FVector::DotProduct(Now.GetRotation().GetForwardVector(), WasFacing) > 0.9)
+				{
+					Match = At;
+				}
+			}
+			if (Match == INDEX_NONE)
+			{
+				return false;
+			}
+			Used[Match] = true;
+		}
+		return true;
 	}
 }
 
@@ -492,13 +402,23 @@ bool AtlasHost::TraceConveyorRun(AFGBuildable* Seed, bool bWholeRun, TArray<AFGB
 	{
 		return false;
 	}
-	// Breadth first through belts, lifts, splitters and mergers, both ways; anything else is where the run ends.
+	// Breadth first through belts and lifts both ways, and through splitters and mergers along a manifold's line only:
+	// in at one end and out the other. The belts off their sides aren't part of the run and stay as they are. Anything
+	// else, or a splitter or merger met from the side, is where the run ends.
 	TSet<AFGBuildable*> Seen = { Seed };
 	Out.Add(Seed);
+	TMap<AFGBuildable*, TArray<UFGFactoryConnectionComponent*>> Line;
 	TArray<UFGFactoryConnectionComponent*> Found;
 	for (int32 Head = 0; Head < Out.Num(); Head++)
 	{
-		AtlasReverseDetail::Ports(Out[Head], Found);
+		if (const TArray<UFGFactoryConnectionComponent*>* Through = Line.Find(Out[Head]))
+		{
+			Found = *Through;
+		}
+		else
+		{
+			AtlasReverseDetail::Ports(Out[Head], Found);
+		}
 		for (UFGFactoryConnectionComponent* Port : Found)
 		{
 			UFGFactoryConnectionComponent* Other = AtlasReverseDetail::Partner(Port);
@@ -510,6 +430,21 @@ bool AtlasHost::TraceConveyorRun(AFGBuildable* Seed, bool bWholeRun, TArray<AFGB
 			if (!bWholeRun || !AtlasReverseDetail::IsOnRun(Next))
 			{
 				OutEnds++;
+				continue;
+			}
+			if (!Next->IsA<AFGBuildableConveyorBase>() && !Line.Contains(Next))
+			{
+				UFGFactoryConnectionComponent* Across = AtlasReverseDetail::LineAcross(Other);
+				if (!Across)
+				{
+					OutEnds++;
+					continue;
+				}
+				Line.Add(Next, { Other, Across });
+			}
+			else if (const TArray<UFGFactoryConnectionComponent*>* Through = Line.Find(Next); Through && !Through->Contains(Other))
+			{
+				OutEnds++; // Back round to a side of a splitter or merger already on the line
 				continue;
 			}
 			if (Seen.Contains(Next))
@@ -592,11 +527,8 @@ AtlasHost::FReverseResult AtlasHost::ReverseConveyors(UWorld* World, AFGCharacte
 	}
 
 	// Everything is checked and worked out before anything is touched, so a refusal leaves the run as it was.
-	TArray<AtlasReverseDetail::FReverseAttachmentChoice> Attachments;
-	bool bAttachmentsListed = false;
 	TArray<AtlasReverseDetail::FReversePlan> Plans;
 	Plans.Reserve(Run.Num());
-	TMap<UClass*, int32> Net;
 	for (AFGBuildable* Building : Run)
 	{
 		if (Building->GetBlueprintDesigner())
@@ -646,79 +578,18 @@ AtlasHost::FReverseResult AtlasHost::ReverseConveyors(UWorld* World, AFGCharacte
 		}
 		else if (Building->IsA<AFGBuildableConveyorAttachment>())
 		{
-			// A splitter turned round is a merger: whichever unlocked building has its ports in the old one's places,
-			// facing the same way, with items going the other way.
+			// A splitter stays a splitter and a merger a merger, turned half a turn on the manifold's line.
 			Plan.Kind = AtlasReverseDetail::EReverseKind::Attachment;
-			if (!bAttachmentsListed)
+			if (!AtlasReverseDetail::PlanAttachment(Building, Plan))
 			{
-				Attachments = AtlasReverseDetail::UnlockedAttachments(World);
-				bAttachmentsListed = true;
+				return Refuse(FString::Printf(TEXT("the %s can't be turned round in place"), *AtlasReverseDetail::BuildingName(Building)));
 			}
-			TArray<AtlasReverseDetail::FReversePortShape> OldShape;
-			AtlasReverseDetail::LiveShape(Building, OldShape);
-			const AtlasReverseDetail::FReverseAttachmentChoice* Chosen = nullptr;
-			for (const AtlasReverseDetail::FReverseAttachmentChoice& Choice : Attachments)
-			{
-				if (AtlasReverseDetail::FitMirror(OldShape, Building->GetActorTransform(), Choice.Shape, Plan.Transform))
-				{
-					Chosen = &Choice;
-					break;
-				}
-			}
-			if (!Chosen)
-			{
-				return Refuse(FString::Printf(TEXT("no unlocked building is the %s turned round"), *AtlasReverseDetail::BuildingName(Building)));
-			}
-			Plan.Class = Chosen->Class;
 			Plan.bLosesSettings = AtlasReverseDetail::HasSettings(Building->GetClass());
-			const TSubclassOf<UFGRecipe> OldRecipe = Plan.Recipe;
-			Plan.Recipe = Chosen->Recipe;
-			if (Plan.Class != Building->GetClass())
-			{
-				// The difference between the two recipes, as the build gun would charge building one and give back the other.
-				for (const FItemAmount& Item : UFGRecipe::GetIngredients(World, Chosen->Recipe))
-				{
-					Net.FindOrAdd(Item.ItemClass.Get()) += Item.Amount;
-				}
-				if (OldRecipe)
-				{
-					for (const FItemAmount& Item : UFGRecipe::GetIngredients(World, OldRecipe))
-					{
-						Net.FindOrAdd(Item.ItemClass.Get()) -= Item.Amount;
-					}
-				}
-			}
 		}
 		else
 		{
 			return Refuse(FString::Printf(TEXT("the %s isn't something Atlas knows how to turn round"), *AtlasReverseDetail::BuildingName(Building)));
 		}
-	}
-
-	// What it costs: nothing for belts and lifts, the difference for splitters and mergers.
-	TArray<FItemAmount> Cost;
-	TArray<TPair<UClass*, int32>> Costs;
-	TArray<TPair<UClass*, int32>> Returns;
-	const bool bFree = Inventory->GetNoBuildCost();
-	for (const TPair<UClass*, int32>& Pair : Net)
-	{
-		if (!Pair.Key || Pair.Value == 0 || bFree)
-		{
-			continue;
-		}
-		if (Pair.Value > 0)
-		{
-			Cost.Add(FItemAmount(TSubclassOf<UFGItemDescriptor>(Pair.Key), Pair.Value));
-			Costs.Add(Pair);
-		}
-		else
-		{
-			Returns.Add(TPair<UClass*, int32>(Pair.Key, -Pair.Value));
-		}
-	}
-	if (!Cost.IsEmpty() && !CanPay(World, Inventory, Cost))
-	{
-		return Refuse(FString::Printf(TEXT("turning the splitters and mergers round needs %s"), *AtlasReverseDetail::ListItems(Costs)));
 	}
 
 	// How everything on the run is joined, inside it and to what is outside it.
@@ -808,12 +679,6 @@ AtlasHost::FReverseResult AtlasHost::ReverseConveyors(UWorld* World, AFGCharacte
 		}
 	}
 
-	// Paid before anything goes, now nothing else can stop it.
-	if (!Cost.IsEmpty() && !Pay(World, Inventory, Cost))
-	{
-		UE_LOG(LogFactoryAtlas, Warning, TEXT("Reverse: couldn't take the whole cost of turning the splitters and mergers round"));
-	}
-
 	// The old run goes as the build gun dismantles it, with no refund: what was on it goes to the player.
 	TArray<FInventoryStack> Items;
 	for (AtlasReverseDetail::FReversePlan& Plan : Plans)
@@ -864,11 +729,16 @@ AtlasHost::FReverseResult AtlasHost::ReverseConveyors(UWorld* World, AFGCharacte
 		case AtlasReverseDetail::EReverseKind::Attachment: Result.Swapped++; Result.SettingsLost += Plan.bLosesSettings ? 1 : 0; break;
 		}
 	};
-	const auto Join = [](UFGFactoryConnectionComponent* A, UFGFactoryConnectionComponent* B)
+	// Every join made, so the ones that don't survive the new pieces being finished can be made again afterwards.
+	TArray<TPair<UFGFactoryConnectionComponent*, UFGFactoryConnectionComponent*>> Joined;
+	// Belts already running that get joined to, which the game has to rebuild the chains of.
+	TSet<AFGBuildableConveyorBase*> Rechain;
+	const auto Join = [&Joined](UFGFactoryConnectionComponent* A, UFGFactoryConnectionComponent* B)
 	{
-		if (A && B && !A->IsConnected() && !B->IsConnected())
+		if (A && B && !A->IsConnected() && !B->IsConnected() && AtlasReverseDetail::Opposite(A->GetDirection(), B->GetDirection()))
 		{
 			A->SetConnection(B);
+			Joined.Emplace(A, B);
 		}
 	};
 	// The free port of the right way round in the same place as an end, if one is there and isn't the run's own.
@@ -900,8 +770,8 @@ AtlasHost::FReverseResult AtlasHost::ReverseConveyors(UWorld* World, AFGCharacte
 		}
 	}
 
-	// Then belts and lifts, each joined to whatever next to it is already finished before it is finished itself, as the
-	// build gun joins a new belt to the end of an old one or to a splitter.
+	// Then belts and lifts, each finished first and then joined to whatever next to it is already finished. A new belt's
+	// ports only get their direction as it finishes, which clears anything joined to them before.
 	for (int32 Index = 0; Index < Plans.Num(); Index++)
 	{
 		AtlasReverseDetail::FReversePlan& Plan = Plans[Index];
@@ -909,6 +779,8 @@ AtlasHost::FReverseResult AtlasHost::ReverseConveyors(UWorld* World, AFGCharacte
 		{
 			continue;
 		}
+		Finish(Plan);
+		Report(Plan);
 		for (const AtlasReverseDetail::FReverseEdge& Edge : Edges)
 		{
 			if (Edge.A == Index && Plans[Edge.B].bFinished)
@@ -930,17 +802,15 @@ AtlasHost::FReverseResult AtlasHost::ReverseConveyors(UWorld* World, AFGCharacte
 			UFGFactoryConnectionComponent* Mine = Plan.NewPorts[End.Port];
 			if (UFGFactoryConnectionComponent* Fits = FitAt(Mine, Plan.PortAt[End.Port], End))
 			{
-				Mine->SetConnection(Fits);
+				Join(Mine, Fits);
 				continue;
 			}
 			Result.LooseFrom.AddUnique(AtlasReverseDetail::BuildingName(IsValid(End.Was) ? End.Was->GetOwner() : nullptr));
 		}
-		Finish(Plan);
-		Report(Plan);
 	}
 
-	// A splitter or merger's own ends, joined only to what isn't a belt: a belt that is already running would have to be
-	// taken out of its chain to be joined afterwards.
+	// A splitter or merger's own ends: the belts off its sides, which stay as they were, and anything else in the same
+	// place. A belt joined to is already running, so its chain is rebuilt below.
 	for (const AtlasReverseDetail::FReverseEnd& End : Ends)
 	{
 		AtlasReverseDetail::FReversePlan& Plan = Plans[End.Plan];
@@ -950,9 +820,13 @@ AtlasHost::FReverseResult AtlasHost::ReverseConveyors(UWorld* World, AFGCharacte
 		}
 		UFGFactoryConnectionComponent* Mine = Plan.NewPorts[End.Port];
 		UFGFactoryConnectionComponent* Fits = FitAt(Mine, Plan.PortAt[End.Port], End);
-		if (Fits && !Fits->GetOwner()->IsA<AFGBuildableConveyorBase>())
+		if (Fits)
 		{
-			Mine->SetConnection(Fits);
+			Join(Mine, Fits);
+			if (AFGBuildableConveyorBase* Running = Cast<AFGBuildableConveyorBase>(Fits->GetOwner()))
+			{
+				Rechain.Add(Running);
+			}
 			continue;
 		}
 		Result.LooseFrom.AddUnique(AtlasReverseDetail::BuildingName(IsValid(End.Was) ? End.Was->GetOwner() : nullptr));
@@ -974,16 +848,60 @@ AtlasHost::FReverseResult AtlasHost::ReverseConveyors(UWorld* World, AFGCharacte
 		}
 	}
 
-	// What was on the run and what the swaps gave back, into the inventory, and a crate by the player for what doesn't fit.
-	for (const TPair<UClass*, int32>& Back : Returns)
+	// Every join is checked: one that came apart is made again. The belts on each are taken out of their chains and put
+	// back, since they were joined after they were finished, so the game rebuilds the chains with the new joins, as it
+	// would for a belt the build gun joined.
+	int32 Rejoined = 0;
+	int32 Failed = 0;
+	for (const TPair<UFGFactoryConnectionComponent*, UFGFactoryConnectionComponent*>& Pair : Joined)
 	{
-		Items.Add(FInventoryStack(Back.Value, TSubclassOf<UFGItemDescriptor>(Back.Key)));
+		UFGFactoryConnectionComponent* A = Pair.Key;
+		UFGFactoryConnectionComponent* B = Pair.Value;
+		if (!IsValid(A) || !IsValid(B))
+		{
+			continue;
+		}
+		const bool bHeld = A->GetConnection() == B && B->GetConnection() == A;
+		if (!bHeld && !A->IsConnected() && !B->IsConnected())
+		{
+			A->SetConnection(B);
+		}
+		if (A->GetConnection() != B)
+		{
+			Failed++;
+			UE_LOG(LogFactoryAtlas, Warning, TEXT("Reverse: couldn't join %s.%s to %s.%s"),
+				*GetNameSafe(A->GetOwner()), *A->GetName(), *GetNameSafe(B->GetOwner()), *B->GetName());
+			for (const UFGFactoryConnectionComponent* Port : { A, B })
+			{
+				const bool bOurs = Plans.ContainsByPredicate([Port](const AtlasReverseDetail::FReversePlan& Plan) { return Plan.New == Port->GetOwner(); });
+				if (!bOurs)
+				{
+					Result.LooseFrom.AddUnique(AtlasReverseDetail::BuildingName(Port->GetOwner()));
+				}
+			}
+			continue;
+		}
+		Rejoined += bHeld ? 0 : 1;
+		for (UFGFactoryConnectionComponent* Port : { A, B })
+		{
+			if (AFGBuildableConveyorBase* Conveyor = Cast<AFGBuildableConveyorBase>(Port->GetOwner()))
+			{
+				Rechain.Add(Conveyor);
+			}
+		}
 	}
-	if (!Costs.IsEmpty() || !Returns.IsEmpty())
+	for (AFGBuildableConveyorBase* Conveyor : Rechain)
 	{
-		Result.CostText = Costs.IsEmpty() ? TEXT("Gave back ") + AtlasReverseDetail::ListItems(Returns)
-			: TEXT("Cost ") + AtlasReverseDetail::ListItems(Costs) + (Returns.IsEmpty() ? FString() : TEXT("; gave back ") + AtlasReverseDetail::ListItems(Returns));
+		Buildables->RemoveConveyor(Conveyor);
 	}
+	for (AFGBuildableConveyorBase* Conveyor : Rechain)
+	{
+		Buildables->AddConveyor(Conveyor);
+	}
+	UE_LOG(LogFactoryAtlas, Display, TEXT("Reverse: %d joins made, %d came apart and were made again, %d couldn't be made, %d belts rechained"),
+		Joined.Num(), Rejoined, Failed, Rechain.Num());
+
+	// What was on the run into the inventory, and a crate by the player for what doesn't fit.
 	TArray<FInventoryStack> Leftover;
 	for (int32 Index = 0; Index < Items.Num(); Index++)
 	{
@@ -1014,6 +932,46 @@ AtlasHost::FReverseResult AtlasHost::ReverseConveyors(UWorld* World, AFGCharacte
 	Result.SeedIndex = Run.IndexOfByKey(Seed);
 	UE_LOG(LogFactoryAtlas, Display, TEXT("Reverse: %d belts, %d lifts, %d splitters and mergers, %d ends loose, %d misplaced"),
 		Result.Belts, Result.Lifts, Result.Swapped, Result.LooseFrom.Num(), Result.Misplaced);
+
+	// Diagnostic: every port on the rebuilt run, now, next tick and two seconds on, to see whether joins hold.
+	TArray<TWeakObjectPtr<UFGFactoryConnectionComponent>> Watched;
+	for (const AtlasReverseDetail::FReversePlan& Plan : Plans)
+	{
+		TArray<UFGFactoryConnectionComponent*> Found;
+		AtlasReverseDetail::Ports(Plan.New, Found);
+		for (UFGFactoryConnectionComponent* Port : Found)
+		{
+			Watched.Add(Port);
+		}
+	}
+	const auto LogPorts = [](const TArray<TWeakObjectPtr<UFGFactoryConnectionComponent>>& Ports, const TCHAR* When)
+	{
+		int32 Open = 0;
+		for (const TWeakObjectPtr<UFGFactoryConnectionComponent>& Weak : Ports)
+		{
+			const UFGFactoryConnectionComponent* Port = Weak.Get();
+			if (!Port)
+			{
+				UE_LOG(LogFactoryAtlas, Warning, TEXT("Reverse check (%s): a port is gone"), When);
+				continue;
+			}
+			const UFGFactoryConnectionComponent* Other = Port->GetConnection();
+			const bool bBack = Other && Other->GetConnection() == Port;
+			if (!Port->IsConnected() || !bBack)
+			{
+				Open++;
+			}
+			UE_LOG(LogFactoryAtlas, Display, TEXT("Reverse check (%s): %s.%s dir=%d connected=%d to=%s.%s back=%d otherConnected=%d"),
+				When, *GetNameSafe(Port->GetOwner()), *Port->GetName(), (int32)Port->GetDirection(), Port->IsConnected(),
+				Other ? *GetNameSafe(Other->GetOwner()) : TEXT("none"), Other ? *Other->GetName() : TEXT("none"), bBack,
+				Other ? Other->IsConnected() : 0);
+		}
+		UE_LOG(LogFactoryAtlas, Display, TEXT("Reverse check (%s): %d of %d ports not joined"), When, Open, Ports.Num());
+	};
+	LogPorts(Watched, TEXT("now"));
+	World->GetTimerManager().SetTimerForNextTick([Watched, LogPorts]() { LogPorts(Watched, TEXT("next tick")); });
+	FTimerHandle Later;
+	World->GetTimerManager().SetTimer(Later, [Watched, LogPorts]() { LogPorts(Watched, TEXT("2s")); }, 2.0f, false);
 	return Result;
 }
 

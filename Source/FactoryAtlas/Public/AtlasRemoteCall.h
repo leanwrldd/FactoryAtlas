@@ -173,9 +173,9 @@ namespace AtlasHost
 	{
 		int32 Belts = 0;
 		int32 Lifts = 0;
-		int32 Swapped = 0;            // Splitters and mergers swapped for their mirror
+		int32 Swapped = 0;            // Splitters and mergers turned round in place
 		int32 SettingsLost = 0;       // Of those, smart or programmable splitters and priority mergers, whose settings don't carry over
-		FString CostText;             // What the swaps cost or gave back, empty when nothing
+		FString CostText;             // Unused since splitters and mergers stopped being swapped; always empty
 		int32 Misplaced = 0;          // Rebuilt, but a port didn't land where the old one was
 		TArray<FString> LooseFrom;    // What the run's ends were on and had to let go of
 		bool bItemsReturned = false;  // Items that were on the belts went to the player
@@ -187,14 +187,14 @@ namespace AtlasHost
 	};
 
 	/**
-	 * Seed, and with bWholeRun every belt, lift, splitter and merger joined to it either way. OutEnds counts where it meets
-	 * something else. False when the run is longer than MaxReverseRun.
+	 * Seed, and with bWholeRun every belt and lift joined to it either way, through splitters and mergers along a
+	 * manifold's line only (not off their sides). OutEnds counts where it meets something else. False when the run is longer than MaxReverseRun.
 	 */
 	bool TraceConveyorRun(AFGBuildable* Seed, bool bWholeRun, TArray<AFGBuildable*>& Out, int32& OutEnds);
 
 	/**
 	 * Rebuilds the run with its flow turned round. Belts and lifts keep their tier, recipe and paint, at no cost and no
-	 * refund; splitters and mergers become their mirror, for the difference in cost. Items on the run go to Player.
+	 * refund; splitters and mergers are turned half a turn in place. Items on the run go to Player.
 	 * Nothing is changed when any of it can't be. Authority only.
 	 */
 	FReverseResult ReverseConveyors(UWorld* World, AFGCharacterPlayer* Player, AFGBuildable* Seed, bool bWholeRun);

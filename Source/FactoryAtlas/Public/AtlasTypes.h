@@ -26,16 +26,33 @@ namespace Atlas
 
 	// The world rectangle map UV 0..1 covers. The stock map's until UpdateMapBounds reads the level's own from its
 	// minimap capture actor, which is what the game's map is drawn from, so another map lines up with the game's.
+	// A map turned or mirrored by its capture has a negative width or height: West and North are then the corner UV 0
+	// lands on, not the west or north edge, and U = (X - West) / Width still holds. MapWidthMetres is always positive.
 	inline double MapWestCm = StockMapWestCm;
 	inline double MapNorthCm = StockMapNorthCm;
 	inline double MapWidthCm = StockMapWidthCm;
 	inline double MapHeightCm = StockMapHeightCm;
 	inline float MapWidthMetres = 7500.f;
+
+	/** A world yaw as the map shows it, for a map whose axes may run backwards. Its own inverse. */
+	inline float MapAngle(float WorldRadians)
+	{
+		if (MapWidthCm > 0.0 && MapHeightCm > 0.0)
+		{
+			return WorldRadians;
+		}
+		float Sin, Cos;
+		FMath::SinCos(&Sin, &Cos, WorldRadians);
+		return FMath::Atan2(MapHeightCm < 0.0 ? -Sin : Sin, MapWidthCm < 0.0 ? -Cos : Cos);
+	}
 	// False on any other map: the realistic imagery is the stock map's and would cover the wrong ground.
 	inline bool bStockMap = true;
 
-	/** Reads the world's map bounds. True when they changed, so anything placed with the old ones is stale. */
-	bool UpdateMapBounds(const ::UWorld* World);
+	/**
+	 * Reads the world's map bounds. True when they changed, so anything placed with the old ones is stale. Quiet logs
+	 * only a change, for the checks that repeat.
+	 */
+	bool UpdateMapBounds(const ::UWorld* World, bool bQuiet = false);
 
 	constexpr int32 GridSize = 32;
 	constexpr int32 GridCells = GridSize * GridSize;
@@ -234,6 +251,7 @@ namespace Atlas
 			return false;
 		}
 
+		Radians = MapAngle(Radians);
 		if (HalfYCm > HalfXCm)
 		{
 			Swap(HalfXCm, HalfYCm);

@@ -460,7 +460,7 @@ namespace AtlasMinimapDetail
 			const float LocalPerMetre = LocalPerMetreOf(Settings);
 
 			const AController* Controller = Pawn->GetController();
-			const float Yaw = FMath::DegreesToRadians(Controller ? Controller->GetControlRotation().Yaw : Pawn->GetActorRotation().Yaw);
+			const float Yaw = MapAngle(FMath::DegreesToRadians(Controller ? Controller->GetControlRotation().Yaw : Pawn->GetActorRotation().Yaw));
 			Overlay->SetView(Yaw, LocalPerMetre);
 
 			// Whole metres, so walking up a ramp changes it now and then, not every frame.
@@ -503,7 +503,7 @@ namespace AtlasMinimapDetail
 				Other.Offset = FVector2f(float(Delta.X), float(Delta.Y)) * (LocalPerMetre / 100.f);
 				const AController* OtherController = OtherPawn->GetController();
 				// Remote players' controllers live on the server only; their pawn's rotation is what replicates.
-				Other.FacingRadians = FMath::DegreesToRadians(OtherController ? OtherController->GetControlRotation().Yaw : OtherPawn->GetActorRotation().Yaw);
+				Other.FacingRadians = MapAngle(FMath::DegreesToRadians(OtherController ? OtherController->GetControlRotation().Yaw : OtherPawn->GetActorRotation().Yaw));
 				Other.Name = State->GetPlayerName();
 			}
 		}

@@ -6,9 +6,12 @@
 
 #include "AtlasRealistic.h"
 
+#include "AtlasSubsystem.h"
 #include "AtlasTypes.h"
 #include "FactoryAtlas.h"
+#include "FGMapManager.h"
 #include "Engine/Texture2D.h"
+#include "Misc/Crc.h"
 #include "IImageWrapper.h"
 #include "IImageWrapperModule.h"
 #include "Containers/Queue.h"
@@ -127,6 +130,14 @@ namespace AtlasRealisticDetail
 		bool bRequested[MaxLevel + 1] = {};
 		TMap<uint64, FTile> Tiles;
 		TSharedRef<FResults, ESPMode::ThreadSafe> Results = MakeShared<FResults, ESPMode::ThreadSafe>();
+
+		// The fog of war over the imagery: the game's own terrain gets it from its material, the tiles do not.
+		TStrongObjectPtr<UTexture2D> FogTexture;
+		FSlateBrush FogBrush;
+		uint32 FogCrc = 0;
+		int32 FogSize = 0;
+		double FogChecked = -1.0;
+		bool bFogLogged = false;
 	};
 
 	// A raw pointer, never destroyed at exit: its strong object pointers must not outlive the object system.
@@ -332,6 +343,132 @@ namespace AtlasRealisticDetail
 		}
 	}
 
+	/**
+	 * Keeps S.FogTexture in step with the map manager's fog of war: a dark texture over the map rectangle, opaque
+	 * where nothing is explored and clear where it is. Null when there is nothing to hide. Looked at once a second;
+	 * a new texture is made only when the fog has changed.
+	 *
+	 * The fog data covers the minimap capture actor's area, which is exactly Atlas's map rectangle, north up. It is
+	 * 4 bytes a pixel, 0 hidden and 255 revealed. Which channel the game reads is not in the headers, so a channel
+	 * that is the same everywhere is taken as unused and the reveal is the largest of the others.
+	 */
+	void UpdateFog(FState& S)
+	{
+		const double Now = FPlatformTime::Seconds();
+		if (Now - S.FogChecked < 1.0)
+		{
+			return;
+		}
+		S.FogChecked = Now;
+
+		const UAtlasSubsystem* Atlas = UAtlasSubsystem::GetActive();
+		UWorld* World = Atlas ? Atlas->GetWorld() : nullptr;
+		const AFGMapManager* Manager = World ? AFGMapManager::Get(World) : nullptr;
+		if (!Manager)
+		{
+			return; // Keep what there is; the manager comes and goes only with the world
+		}
+		const TArray<uint8>& Raw = Manager->GetFogOfWarRawData();
+		const int32 Size = FMath::RoundToInt32(FMath::Sqrt(double(Raw.Num() / 4)));
+		if (Size <= 0 || Size * Size * 4 != Raw.Num())
+		{
+			if (!S.bFogLogged)
+			{
+				S.bFogLogged = true;
+				UE_LOG(LogFactoryAtlas, Warning, TEXT("Realistic map: fog of war data is %d bytes, not a square of 4-byte pixels; no fog drawn"), Raw.Num());
+			}
+			S.FogTexture.Reset();
+			return;
+		}
+		const uint32 Crc = FCrc::MemCrc32(Raw.GetData(), Raw.Num());
+		if (Crc == S.FogCrc && Size == S.FogSize)
+		{
+			return;
+		}
+		S.FogCrc = Crc;
+		S.FogSize = Size;
+
+		const int32 Pixels = Size * Size;
+		uint8 Min[4] = { 255, 255, 255, 255 };
+		uint8 Max[4] = { 0, 0, 0, 0 };
+		for (int32 i = 0; i < Pixels; i++)
+		{
+			for (int32 C = 0; C < 4; C++)
+			{
+				Min[C] = FMath::Min(Min[C], Raw[i * 4 + C]);
+				Max[C] = FMath::Max(Max[C], Raw[i * 4 + C]);
+			}
+		}
+		bool bUsed[4];
+		bool bAnyUsed = false;
+		for (int32 C = 0; C < 4; C++)
+		{
+			bUsed[C] = Min[C] != Max[C];
+			bAnyUsed |= bUsed[C];
+		}
+		if (!bAnyUsed)
+		{
+			// All one value: either all hidden or all revealed. Every channel then says the same.
+			for (bool& bChannel : bUsed)
+			{
+				bChannel = true;
+			}
+		}
+		if (!S.bFogLogged)
+		{
+			S.bFogLogged = true;
+			UE_LOG(LogFactoryAtlas, Display, TEXT("Realistic map fog: %d x %d, channel ranges %d-%d %d-%d %d-%d %d-%d"),
+				Size, Size, Min[0], Max[0], Min[1], Max[1], Min[2], Max[2], Min[3], Max[3]);
+		}
+
+		TArray<uint8> Mask;
+		Mask.SetNumUninitialized(Pixels * 4);
+		bool bAnyHidden = false;
+		for (int32 i = 0; i < Pixels; i++)
+		{
+			uint8 Reveal = 0;
+			for (int32 C = 0; C < 4; C++)
+			{
+				if (bUsed[C])
+				{
+					Reveal = FMath::Max(Reveal, Raw[i * 4 + C]);
+				}
+			}
+			uint8* D = &Mask[i * 4];
+			D[0] = 14; D[1] = 13; D[2] = 12; // BGR, the plain ground's dark grey
+			D[3] = uint8(255 - Reveal);
+			bAnyHidden |= Reveal < 255;
+		}
+		if (!bAnyHidden)
+		{
+			S.FogTexture.Reset(); // Fully explored, or fog turned off
+			return;
+		}
+
+		// As in MakeTexture: fill the mip first, then make the resource once.
+		UTexture2D* Texture = UTexture2D::CreateTransient(Size, Size, PF_B8G8R8A8);
+		if (!Texture)
+		{
+			return;
+		}
+		FByteBulkData& Bulk = Texture->GetPlatformData()->Mips[0].BulkData;
+		Bulk.Lock(LOCK_READ_WRITE);
+		FMemory::Memcpy(Bulk.Realloc(Mask.Num()), Mask.GetData(), Mask.Num());
+		Bulk.Unlock();
+		Texture->SRGB = true;
+		Texture->Filter = TF_Bilinear;
+		Texture->AddressX = TA_Clamp;
+		Texture->AddressY = TA_Clamp;
+		Texture->LODGroup = TEXTUREGROUP_UI;
+		Texture->NeverStream = true;
+		Texture->UpdateResource();
+		S.FogTexture.Reset(Texture);
+		S.FogBrush.SetResourceObject(Texture);
+		S.FogBrush.ImageSize = FVector2f(float(Size));
+		S.FogBrush.DrawAs = ESlateBrushDrawType::Image;
+		S.FogBrush.Tiling = ESlateBrushTileType::NoTile;
+	}
+
 	/** The tiles of one level that a view shows, as an inclusive range of SCIM tile columns and rows. */
 	struct FRange
 	{
@@ -380,6 +517,7 @@ namespace Atlas::Realistic
 		RequestLevels(S);
 		TakeResults(S);
 		Evict(S);
+		UpdateFog(S);
 		if (!S.Sets[MinLevel].IsValid())
 		{
 			return INDEX_NONE; // Still loading; the coarsest level is the floor everything else stands on
@@ -527,6 +665,10 @@ namespace Atlas::Realistic
 					Draw(*Tile, Target, X, Y, Layer);
 				}
 			}
+		}
+		if (Drawn > 0 && S.FogTexture.IsValid())
+		{
+			FSlateDrawElement::MakeBox(Out, ++Layer, FPaintGeometry(MapRect.GetTopLeft2f(), MapRect.GetSize2f(), 1.f), &S.FogBrush);
 		}
 		Out.PopClip();
 

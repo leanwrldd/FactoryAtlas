@@ -105,6 +105,8 @@ namespace Atlas
 		int32 CapturePixels = 0;  // Capture pixels a tile, before the margin
 		int32 MarginPixels = 0;   // Capture pixels of margin on each side
 		int32 TargetPixels = 0;   // The render target's side
+		double WestCm = 0.0;      // The map's true north-west corner, whichever way its UV runs
+		double NorthCm = 0.0;
 		double TileCm = 0.0;
 		double TargetCm = 0.0;    // World width the render target covers, margin included
 		float Exposure = 1.f;
@@ -123,8 +125,8 @@ namespace AtlasRenderDetail
 	bool CaptureTile(FRenderJob& J, USceneCaptureComponent2D& Capture, int32 Index, TArray<FFloat16Color>& Out)
 	{
 		const FRenderTile& Tile = J.Grid[Index];
-		const double CenterX = MapWestCm + (Index % Tiles + 0.5) * J.TileCm;
-		const double CenterY = MapNorthCm + (Index / Tiles + 0.5) * J.TileCm;
+		const double CenterX = J.WestCm + (Index % Tiles + 0.5) * J.TileCm;
+		const double CenterY = J.NorthCm + (Index / Tiles + 0.5) * J.TileCm;
 		const double Top = Tile.TopCm + AboveCm;
 		const double Depth = FMath::Max(Top - Tile.BottomCm + AboveCm, MinDepthCm);
 
@@ -353,7 +355,11 @@ void UAtlasSubsystem::StartRenderExport()
 	J.CapturePixels = J.TilePixels * Supersample;
 	J.MarginPixels = FMath::Max(8, FMath::RoundToInt32(J.CapturePixels * MarginFraction));
 	J.TargetPixels = J.CapturePixels + J.MarginPixels * 2;
-	J.TileCm = MapWidthCm / Tiles; // The map is square to within a centimetre
+	// The export is north up on the world's own axes even when the game's map runs an axis backwards, so its tiles
+	// start from the map's true north-west corner.
+	J.WestCm = FMath::Min(MapWestCm, MapWestCm + MapWidthCm);
+	J.NorthCm = FMath::Min(MapNorthCm, MapNorthCm + MapHeightCm);
+	J.TileCm = FMath::Abs(MapWidthCm) / Tiles; // The map is square to within a centimetre
 	J.TargetCm = J.TileCm * J.TargetPixels / J.CapturePixels;
 	J.Grid.SetNum(Tiles * Tiles);
 
@@ -361,10 +367,10 @@ void UAtlasSubsystem::StartRenderExport()
 	const double MarginCm = (J.TargetCm - J.TileCm) * 0.5;
 	const auto ForTiles = [&J, MarginCm](double MinX, double MinY, double MaxX, double MaxY, TFunctionRef<void(FRenderTile&)> Visit)
 	{
-		const double Left = (MinX - MarginCm - MapWestCm) / J.TileCm;
-		const double Right = (MaxX + MarginCm - MapWestCm) / J.TileCm;
-		const double Upper = (MinY - MarginCm - MapNorthCm) / J.TileCm;
-		const double Lower = (MaxY + MarginCm - MapNorthCm) / J.TileCm;
+		const double Left = (MinX - MarginCm - J.WestCm) / J.TileCm;
+		const double Right = (MaxX + MarginCm - J.WestCm) / J.TileCm;
+		const double Upper = (MinY - MarginCm - J.NorthCm) / J.TileCm;
+		const double Lower = (MaxY + MarginCm - J.NorthCm) / J.TileCm;
 		if (Right < 0.0 || Lower < 0.0 || Left >= Tiles || Upper >= Tiles)
 		{
 			return;

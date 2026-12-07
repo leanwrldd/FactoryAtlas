@@ -1,7 +1,7 @@
 {
 	"FileVersion": 3,
 	"Version": 0,
-	"VersionName": "0.10.0",
+	"VersionName": "0.10.1",
 	"FriendlyName": "Atlas",
 	"Description": "A much better map. Every building is drawn live on the in-game map with layers, a height filter, paint colors, hover info and image export, at almost no cost to the game. Realistic map imagery © Satisfactory Calculator (satisfactory-calculator.com), used with permission.",
 	"Category": "Modding",
@@ -29,7 +29,7 @@
 			"SemVersion": "^3.12.0"
 		}
 	],
-	"SemVersion": "0.10.0",
+	"SemVersion": "0.10.1",
 	"GameVersion": ">=491125",
 	"RequiredOnRemote": true
 }

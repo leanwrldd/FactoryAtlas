@@ -653,19 +653,26 @@ void Atlas::ForEachTemplateMesh(UClass* Class, TFunctionRef<void(UStaticMesh*, c
 	}
 }
 
-bool Atlas::UpdateMapBounds(const UWorld* World)
+bool Atlas::UpdateMapBounds(const UWorld* World, bool bQuiet)
 {
+	FString Problem;
 	double West = StockMapWestCm, North = StockMapNorthCm, Width = StockMapWidthCm, Height = StockMapHeightCm;
 	const AFGMinimapCaptureActor* Capture = World ? UFGMapFunctionLibrary::GetMinimapCaptureActor(const_cast<UWorld*>(World)) : nullptr;
 	if (Capture)
 	{
-		// Two points through the game's own world-to-map function give its scale and offset on each axis.
+		// Three points through the game's own world-to-map function give its scale and offset on each axis. A capture
+		// turned half way round (Random World Generator turns its own) runs an axis backwards, which a negative width
+		// or height carries; one turned a quarter swaps the axes, which nothing here can draw.
 		const double Step = 100000.0;
 		const FVector2D A = UFGMapFunctionLibrary::GetNormalizedPosition(Capture, FVector::ZeroVector);
-		const FVector2D B = UFGMapFunctionLibrary::GetNormalizedPosition(Capture, FVector(Step, Step, 0.0));
-		const double PerCmX = (B.X - A.X) / Step, PerCmY = (B.Y - A.Y) / Step;
-		// Anything outside 100 m to 1000 km is a broken or rotated capture: keep the stock bounds over a nonsense map.
-		if (PerCmX > 1e-8 && PerCmX < 1e-4 && PerCmY > 1e-8 && PerCmY < 1e-4)
+		const FVector2D BX = UFGMapFunctionLibrary::GetNormalizedPosition(Capture, FVector(Step, 0.0, 0.0));
+		const FVector2D BY = UFGMapFunctionLibrary::GetNormalizedPosition(Capture, FVector(0.0, Step, 0.0));
+		const double PerCmX = (BX.X - A.X) / Step, PerCmY = (BY.Y - A.Y) / Step;
+		const double CrossX = (BX.Y - A.Y) / Step, CrossY = (BY.X - A.X) / Step;
+		// Anything outside 100 m to 1000 km is a broken capture: keep the stock bounds over a nonsense map.
+		const auto InRange = [](double PerCm) { return FMath::Abs(PerCm) > 1e-8 && FMath::Abs(PerCm) < 1e-4; };
+		const bool bAligned = FMath::Abs(CrossX) < FMath::Abs(PerCmX) * 1e-3 && FMath::Abs(CrossY) < FMath::Abs(PerCmY) * 1e-3;
+		if (InRange(PerCmX) && InRange(PerCmY) && bAligned)
 		{
 			Width = 1.0 / PerCmX;
 			Height = 1.0 / PerCmY;
@@ -674,7 +681,8 @@ bool Atlas::UpdateMapBounds(const UWorld* World)
 		}
 		else
 		{
-			UE_LOG(LogFactoryAtlas, Warning, TEXT("Map bounds: the minimap capture gives %g, %g per cm; using the stock map's"), PerCmX, PerCmY);
+			Problem = FString::Printf(TEXT("the minimap capture gives %g, %g per cm (across %g, %g), so the stock map's are used"),
+				PerCmX, PerCmY, CrossX, CrossY);
 		}
 	}
 	// The stock map within a metre keeps its exact numbers, so nothing on it moves by a rounding.
@@ -689,11 +697,20 @@ bool Atlas::UpdateMapBounds(const UWorld* World)
 	MapNorthCm = North;
 	MapWidthCm = Width;
 	MapHeightCm = Height;
-	MapWidthMetres = float(Width / 100.0);
+	MapWidthMetres = float(FMath::Abs(Width) / 100.0);
 	bStockMap = bStock;
-	UE_LOG(LogFactoryAtlas, Display, TEXT("Map bounds: %s, west %.0f north %.0f, %.0f x %.0f m%s"),
-		bStock ? TEXT("stock map") : TEXT("not the stock map"), West, North, Width / 100.0, Height / 100.0,
-		Capture ? TEXT("") : TEXT(" (no minimap capture actor)"));
+	// Checked again every second for a mod that moves the capture after the world starts, so only a change is told then.
+	if (bChanged || !bQuiet)
+	{
+		if (!Problem.IsEmpty())
+		{
+			UE_LOG(LogFactoryAtlas, Warning, TEXT("Map bounds: %s"), *Problem);
+		}
+		UE_LOG(LogFactoryAtlas, Display, TEXT("Map bounds: %s, UV 0 at %.0f, %.0f, %.0f x %.0f m%s%s"),
+			bStock ? TEXT("stock map") : TEXT("not the stock map"), West, North, Width / 100.0, Height / 100.0,
+			(Width < 0.0 || Height < 0.0) ? TEXT(" (axes run backwards)") : TEXT(""),
+			Capture ? TEXT("") : TEXT(" (no minimap capture actor)"));
+	}
 	return bChanged;
 }
 
@@ -2376,6 +2393,20 @@ void UAtlasSubsystem::OnMapClosed(EView View)
 
 void UAtlasSubsystem::EnsureScanned()
 {
+	// Random World Generator resizes and turns the minimap capture well after the world starts, so the bounds read
+	// then go stale. Everything placed with them is placed again.
+	const double Now = FPlatformTime::Seconds();
+	if (Now - LastBoundsCheckSeconds >= 1.0)
+	{
+		LastBoundsCheckSeconds = Now;
+		if (Atlas::UpdateMapBounds(GetWorld(), true))
+		{
+			bWantsRescan = bWantsRescan || bScanned || ScanState.bActive;
+			LastMarkerSeconds = -1000.0;
+			LastRadiationSeconds = -1.0;
+		}
+	}
+
 	RequestMirror(false);
 	if (ScanState.bActive)
 	{

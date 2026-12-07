@@ -322,7 +322,7 @@ private:
 		{
 			const FVector2f Player = LocalOrigin + ToUv(Pawn->GetActorLocation()) * Zoom;
 			const AController* Controller = Pawn->GetController();
-			const float Yaw = FMath::DegreesToRadians(Controller ? Controller->GetControlRotation().Yaw : Pawn->GetActorRotation().Yaw);
+			const float Yaw = MapAngle(FMath::DegreesToRadians(Controller ? Controller->GetControlRotation().Yaw : Pawn->GetActorRotation().Yaw));
 			const FVector2f Facing(FMath::Cos(Yaw), FMath::Sin(Yaw));
 			const FLinearColor Orange(1.f, 0.45f, 0.08f, 1.f);
 			TArray<FVector2f> Line = { Player, Player + Facing * 22.f };

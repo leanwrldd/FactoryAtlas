@@ -430,8 +430,8 @@ void FAtlasMapPainter::UpdateUncovered(const FGrid& Grid, const FIntRect& Cells,
 	Bits.SetNumZeroed((Width * Height + 63) / 64);
 
 	// Half sizes are in 10 cm steps, positions in steps of the map's width over PositionMax.
-	const float UnitsPerHalfX = float(10.0 * PositionMax / MapWidthCm);
-	const float UnitsPerHalfY = float(10.0 * PositionMax / MapHeightCm);
+	const float UnitsPerHalfX = float(10.0 * PositionMax / FMath::Abs(MapWidthCm));
+	const float UnitsPerHalfY = float(10.0 * PositionMax / FMath::Abs(MapHeightCm));
 	// The pixels whose centres the box covers, clipped to the raster; always at least the pixel it is centred in.
 	const auto PixelsOf = [&](const FVector4f& Record, FIntRect& Out) -> bool
 	{
@@ -856,7 +856,7 @@ int32 FAtlasMapPainter::PaintPlace(const UAtlasSubsystem& Atlas, EView View, FSl
 	const FLinearColor Good(0.35f, 0.92f, 0.45f, 1.f);
 	const FLinearColor Bad(1.f, 0.25f, 0.2f, 1.f);
 	const FLinearColor Edge(0.02f, 0.02f, 0.025f, 0.9f);
-	const FVector2f PixelsPerCm(FMath::Abs(Scale.X) / float(MapWidthCm), FMath::Abs(Scale.Y) / float(MapHeightCm));
+	const FVector2f PixelsPerCm(FMath::Abs(Scale.X) / float(FMath::Abs(MapWidthCm)), FMath::Abs(Scale.Y) / float(FMath::Abs(MapHeightCm)));
 	// Never smaller than a few pixels, so the ghost stays visible zoomed out.
 	const FVector2f Half(FMath::Max(Place.GhostHalf.X * PixelsPerCm.X, 4.f), FMath::Max(Place.GhostHalf.Y * PixelsPerCm.Y, 4.f));
 	constexpr float NodeSize = 9.f;
@@ -867,7 +867,7 @@ int32 FAtlasMapPainter::PaintPlace(const UAtlasSubsystem& Atlas, EView View, FSl
 	const auto Ghost = [&](const FTransform& Transform, const FLinearColor& Color)
 	{
 		const FVector2f Center = ToScreen(Transform.TransformPosition(Place.GhostBoxCenter));
-		const float Yaw = FMath::DegreesToRadians(float(Transform.Rotator().Yaw));
+		const float Yaw = MapAngle(FMath::DegreesToRadians(float(Transform.Rotator().Yaw)));
 		const float Cos = FMath::Cos(Yaw);
 		const float Sin = FMath::Sin(Yaw);
 		const auto Corner = [&](float X, float Y) { return Center + FVector2f(X * Cos - Y * Sin, X * Sin + Y * Cos); };

@@ -111,6 +111,10 @@ UAtlasModConfig::UAtlasModConfig(const FObjectInitializer& ObjectInitializer)
 	AddBool(Hover, TEXT("Highlight"), TEXT("Highlight hovered building"),
 		TEXT("Outlines the building under the cursor."), Defaults.bHighlight);
 
+	UCP_Section* Interface = AddSection(Root, TEXT("Interface"), TEXT("Interface"));
+	AddBool(Interface, TEXT("Tooltips"), TEXT("Show tooltips"),
+		TEXT("Shows a short explanation when the cursor rests on a button or field in the Atlas panel."), Defaults.bTooltips);
+
 	UCP_Section* Map = AddSection(Root, TEXT("Map"), TEXT("Map"));
 	AddBool(Map, TEXT("Outlines"), TEXT("Building outlines"),
 		TEXT("Draws an outline around every building."), Defaults.bOutlines);
@@ -174,6 +178,9 @@ bool UAtlasModConfig::Read(const UObject* WorldContext, Atlas::FSettings& Settin
 	ReadBool(Hover, TEXT("Efficiency"), Settings.bHoverEfficiency);
 	ReadBool(Hover, TEXT("Clock"), Settings.bHoverClock);
 	ReadBool(Hover, TEXT("Highlight"), Settings.bHighlight);
+
+	const UConfigPropertySection* Interface = Cast<UConfigPropertySection>(Root->SectionProperties.FindRef(TEXT("Interface")));
+	ReadBool(Interface, TEXT("Tooltips"), Settings.bTooltips);
 
 	const UConfigPropertySection* Map = Cast<UConfigPropertySection>(Root->SectionProperties.FindRef(TEXT("Map")));
 	ReadBool(Map, TEXT("Outlines"), Settings.bOutlines);

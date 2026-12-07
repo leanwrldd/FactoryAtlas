@@ -255,6 +255,7 @@ namespace Atlas
 		int32 BeltTierFromTop = 0; // Belts built from the map: 0 is the highest unlocked Mk, 1 the one below, and so on
 		int32 PipeTierFromTop = 0; // The same for pipes
 		bool bAllowClipping = true; // Build from the map through other buildings, ignoring only clearance overlaps
+		bool bTooltips = true; // Hover tooltips on the Atlas panel's buttons and fields
 		// The minimap in a corner of the screen while playing (AtlasMinimap.cpp). Shown from Mods > Atlas; its size,
 		// zoom and corner are on the map's Settings tab.
 		bool bMinimap = true;
@@ -1149,6 +1150,8 @@ private:
 	bool bScanned = false;
 	bool bBound = false;
 	bool bWantsRescan = false;
+	// When the map bounds were last read again. Another mod can move the minimap capture after the world starts.
+	double LastBoundsCheckSeconds = 0.0;
 	double LastScanSeconds = 0.0;
 	int32 BuiltStress = 0;
 

@@ -141,6 +141,20 @@ namespace
 		return UAtlasSubsystem::GetActive();
 	}
 
+	/**
+	 * A tooltip that reports itself empty while "Show tooltips" (Mods > Atlas) is off. Slate skips empty tooltips, and
+	 * asking on every hover lets the setting apply to panels that are already built.
+	 */
+	class SAtlasToolTip : public SToolTip
+	{
+	public:
+		virtual bool IsEmpty() const override
+		{
+			const UAtlasSubsystem* Atlas = Sub();
+			return (Atlas && !Atlas->GetSettings().bTooltips) || SToolTip::IsEmpty();
+		}
+	};
+
 	/** A plain tooltip as a dark tile, instead of Slate's stock look. */
 	TSharedPtr<IToolTip> MakeTip(const FText& Text)
 	{
@@ -149,7 +163,7 @@ namespace
 			return nullptr; // A custom tooltip would show as an empty tile
 		}
 		const FAtlasStyle& Style = FAtlasStyle::Get();
-		return SNew(SToolTip)
+		return SNew(SAtlasToolTip)
 			.BorderImage(&Style.Clear)
 			.TextMargin(FMargin(0.f))
 			[
@@ -709,10 +723,21 @@ public:
 				[
 					SNew(SBox)
 					.WidthOverride(290.f)
+					// No taller than the room above the game's own bar along the bottom; past that the tab scrolls.
+					.MaxDesiredHeight_Lambda([this]() -> FOptionalSize
+					{
+						const float Height = float(GetCachedGeometry().GetLocalSize().Y);
+						if (Height <= 0.f)
+						{
+							return FOptionalSize(); // Not laid out yet
+						}
+						const float Below = View == EView::Game ? HintInset + 106.f : 12.f;
+						return FMath::Max(160.f, Height - 6.f - Below);
+					})
 					[
 						SNew(SVerticalBox)
 						+ SVerticalBox::Slot().AutoHeight()[MakeHeader()]
-						+ SVerticalBox::Slot().AutoHeight()[MakeBody()]
+						+ SVerticalBox::Slot().FillHeight(1.f)[MakeBody()]
 					]
 				]
 			]
@@ -3075,23 +3100,31 @@ private:
 				+ SHorizontalBox::Slot().FillWidth(1.f)[MakeTab(TEXT("Layers"), false)]
 				+ SHorizontalBox::Slot().FillWidth(1.f)[MakeTab(TEXT("Settings"), true)]
 			]
-			+ SVerticalBox::Slot().AutoHeight().Padding(FMargin(10.f, 8.f, 10.f, 10.f))
+			// Fills what the panel has room for and scrolls the rest, so a long tab never runs off the screen.
+			+ SVerticalBox::Slot().FillHeight(1.f)
 			[
-				SNew(SOverlay)
-				+ SOverlay::Slot()
+				SNew(SScrollBox)
+				.Style(&FAtlasStyle::Get().Scroll)
+				.ScrollBarStyle(&FAtlasStyle::Get().ScrollBar)
+				.ScrollBarVisibility(EVisibility::Collapsed)
+				+ SScrollBox::Slot().Padding(FMargin(10.f, 8.f, 10.f, 10.f))
 				[
-					SNew(SBox)
-					.Visibility_Lambda([this]() { return bSettingsTab ? EVisibility::Collapsed : EVisibility::Visible; })
+					SNew(SOverlay)
+					+ SOverlay::Slot()
 					[
-						MakeLayersTab()
+						SNew(SBox)
+						.Visibility_Lambda([this]() { return bSettingsTab ? EVisibility::Collapsed : EVisibility::Visible; })
+						[
+							MakeLayersTab()
+						]
 					]
-				]
-				+ SOverlay::Slot()
-				[
-					SNew(SBox)
-					.Visibility_Lambda([this]() { return bSettingsTab ? EVisibility::Visible : EVisibility::Collapsed; })
+					+ SOverlay::Slot()
 					[
-						MakeSettingsTab()
+						SNew(SBox)
+						.Visibility_Lambda([this]() { return bSettingsTab ? EVisibility::Visible : EVisibility::Collapsed; })
+						[
+							MakeSettingsTab()
+						]
 					]
 				]
 			];
@@ -3602,7 +3635,7 @@ private:
 				+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center)
 				[
 					SNew(SBox).WidthOverride(90.f)
-					.ToolTip(MakeTip(FText::FromString(TEXT("Rebuild this belt and everything joined to it, belts, lifts, splitters and mergers, running the other way (Alt + V)."))))
+					.ToolTip(MakeTip(FText::FromString(TEXT("Rebuild this belt and the line it is on, through splitters and mergers, running the other way (Alt + V). Splitters and mergers are turned round in place; the belts off their sides stay as they are."))))
 					[
 						MakeTextButton(FText::FromString(TEXT("Reverse run")), []() { return false; },
 							[]() { if (Sub()) { Sub()->ReverseSelected(true); } })
@@ -3623,7 +3656,7 @@ private:
 			];
 	}
 
-	/** "The run is 6 belts, 1 lift and 2 splitters. Splitters become mergers..." */
+	/** "The run is 6 belts, 1 lift and 2 splitters. Splitters and mergers on the line are turned round..." */
 	static FString ReverseSummary()
 	{
 		if (!Sub())
@@ -3660,7 +3693,7 @@ private:
 		Text += TEXT(".");
 		if (Run.Splitters + Run.Mergers + Run.OtherAttachments > 0)
 		{
-			Text += TEXT(" Splitters become mergers and mergers splitters, for the difference in cost; smart and priority settings are lost.");
+			Text += TEXT(" Splitters and mergers on the line are turned round in place, so they still split or merge; the belts off their sides stay as they are. Smart and priority settings are lost.");
 		}
 		Text += TEXT(" Belts and lifts keep their tier and paint at no cost; items on them come to you.");
 		if (Run.Ends > 0)
